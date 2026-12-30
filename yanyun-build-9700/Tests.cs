@@ -708,10 +708,42 @@ public static class Tests
             g.FillRectangle(Brushes.Black, 350, 300, 2050, 960);
             g.DrawString("自选商品", font, Brushes.White, 435, 670);
             Check(new MarketNavigation(" 自选商品 ").Identify(frame) == EntryStep.ProductCard, "typed item");
+            g.DrawString("珍品外观", font, Brushes.White, 723, 210);
+            var rare = new MarketNavigation("八音窍", true);
+            Check(rare.Identify(frame) == EntryStep.RareTab, "explicit rare route skips recommended");
+            Check(instrument.Identify(frame) == EntryStep.RareTab, "missing card goes to rare tab");
+            Check(new MarketNavigation("自选商品").Identify(frame) == EntryStep.ProductCard,
+                "auto uses visible recommended card");
+            g.FillRectangle(Brushes.Black, 465, 200, 725, 78);
+            g.DrawString("外观推荐", font, Brushes.White, 500, 210);
+            g.DrawString("珍品外观", font, Brushes.Gold, 723, 210);
+            Check(rare.Identify(frame) == EntryStep.RareTab, "hover does not select rare tab");
+            g.FillRectangle(Brushes.Gold, 720, 275, 180, 2);
+            Check(instrument.Identify(frame) == EntryStep.RareGrid, "stay on rare tab to scroll");
+            g.DrawString("八音窍", font, Brushes.White, 1055, 753);
+            Check(rare.Identify(frame, out found) == EntryStep.ProductCard && found.X > 1050 &&
+                found.X < 1200 && found.Y > 750 && found.Y < 800, "rare title position");
+            Check(new MarketNavigation("音窍").Identify(frame) == EntryStep.RareGrid, "rare rejects suffix");
+            Check(!MarketNavigation.ShouldTryRare(EntryStep.SelectItem, 2) &&
+                MarketNavigation.ShouldTryRare(EntryStep.SelectItem, 3) &&
+                !MarketNavigation.ShouldTryRare(EntryStep.PublicTab, 3), "fallback only during item lookup");
+            bool up = true;
+            int unchanged = 3;
+            Check(MarketNavigation.ContinueSearch(ref up, ref unchanged, 3) && up, "keep looking after three");
+            unchanged = 5;
+            Check(MarketNavigation.ContinueSearch(ref up, ref unchanged, 5) && !up && unchanged == 0,
+                "reverse at top");
+            unchanged = 5;
+            Check(!MarketNavigation.ContinueSearch(ref up, ref unchanged, 18), "stop at bottom");
+            up = true;
+            unchanged = 0;
+            Check(MarketNavigation.ContinueSearch(ref up, ref unchanged, 48) && !up &&
+                !MarketNavigation.ContinueSearch(ref up, ref unchanged, 144), "bound scrolling on changing grids");
             g.Clear(Color.Black);
             g.DrawString("我的关注   心愿单", font, Brushes.Gold, 202, 58);
             g.DrawString("前往购买", font, Brushes.White, 2350, 1320);
             Check(nav.Identify(frame) == EntryStep.SelectItem, "do not open unverified favorite");
+            Check(rare.Identify(frame) == EntryStep.Back, "leave unmatched favorites to find rare items");
             g.DrawString("岁华·碧海流辉", font, Brushes.White, 1935, 234);
             Check(nav.Identify(frame) == EntryStep.OpenListings, "verified favorite and entry button");
             g.FillRectangle(Brushes.Black, 2345, 1310, 167, 68);
@@ -849,7 +881,9 @@ public static class Tests
             !UpdateCheck.IsNewer(typeof(UpdateCheck).Assembly.GetName().Version.ToString(), UpdateCheck.CurrentTag),
             "launcher version matches binary");
         string json = @"{""tag_name"":""v1.2"",""draft"":false,""prerelease"":false,""html_url"":""https://example.invalid""}";
-        string tag = UpdateCheck.ReadTag(json);
+        string tag = UpdateCheck.ReadRelease(json).Tag;
+        Check(UpdateCheck.ReadRelease(json.Replace("{", "{\"body\":\"更新内容\",")).Notes == "更新内容",
+            "show release notes as text");
         Check(tag == "v1.2", "read release tag");
         Check(UpdateCheck.ReleasePage(tag) == "https://github.com/mmingtao0-source/YanYun/releases/tag/v1.2",
             "only open the configured GitHub release");
@@ -858,7 +892,7 @@ public static class Tests
             json.Replace("v1.2", "../other"), json.Replace("v1.2", "v1.99999999999999") })
         {
             bool rejected = false;
-            try { UpdateCheck.ReadTag(invalid); }
+            try { UpdateCheck.ReadRelease(invalid); }
             catch (System.IO.InvalidDataException) { rejected = true; }
             Check(rejected, "reject invalid release: " + invalid);
         }

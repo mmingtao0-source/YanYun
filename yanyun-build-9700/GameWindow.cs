@@ -601,6 +601,33 @@ namespace YanYun
             }
         }
 
+        // The artwork can hide a whole line from full-grid OCR. Locate the bright
+        // bottom edge shared by the three cards, even partway through a scroll.
+        internal Point FindRareTitle(Bitmap frame)
+        {
+            for (int edge = 1250; edge >= 365; edge--)
+            {
+                int bright = 0;
+                for (int x = 410; x < 2360; x += 55)
+                {
+                    int px = x * frame.Width / 2560;
+                    int green = frame.GetPixel(px, edge * frame.Height / 1440).G;
+                    if (green >= 100 && green - frame.GetPixel(px, (edge + 4) * frame.Height / 1440).G > 50)
+                        bright++;
+                }
+                if (bright < 18) continue;
+                for (int column = 0; column < 3; column++)
+                {
+                    int left = 364 + column * 678;
+                    string title = Region(frame, left, edge - 55, 400, 58, 1);
+                    if (NormalizeName(title) == Item)
+                        return new Point(left + 125, edge - 24);
+                }
+                edge -= 120;
+            }
+            return Point.Empty;
+        }
+
         private static string ParseClock(string text)
         {
             // Windows OCR sometimes turns the small colon into a dot or drops it.

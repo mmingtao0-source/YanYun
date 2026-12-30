@@ -2,6 +2,7 @@ using System;
 using System.Drawing;
 using System.Diagnostics;
 using System.IO;
+using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -35,9 +36,10 @@ namespace YanYun
         private readonly StatusOverlay overlay;
         private Cycle displayCycle;
         private readonly NumericUpDown speed, amount, refreshInterval, idleSeconds;
-        private readonly ComboBox compare, refreshKey, product;
+        private readonly ComboBox compare, refreshKey, category, product;
         private readonly Button start, stop, checkUpdates;
         private bool checking;
+        private UpdateCheck.Release pendingUpdate;
         private readonly Panel settings, statistics;
         private readonly Label elapsed, period, keys, reason;
         private readonly Label[] totals = new Label[6];
@@ -83,7 +85,7 @@ namespace YanYun
             var game = GameWindow.Find(optional: true);
             connection.Text = UpdateCheck.CurrentTag + "     " + (game == null ? "未连接" : game.Description);
             checkUpdates = ActionButton(header, "检查更新", 816, 10, 105, 34, field, ice);
-            checkUpdates.Click += CheckUpdates;
+            checkUpdates.Click += async delegate { await CheckUpdates(false); };
             var openLogs = ActionButton(header, "日志目录", 935, 10, 105, 34, field, ice);
             openLogs.Click += OpenLogs;
             start = ActionButton(this, "开始抢购", 798, 632, 242, 44, blue, Color.White);
@@ -103,10 +105,12 @@ namespace YanYun
 
             settings = Block(this, 20, 185, 348, 491, panelColor);
             Heading(settings, "运行设置", 0);
-            Caption(settings, "运行模式", 16, 53, 120, 23, 14, muted);
-            Caption(settings, "目标商品", 145, 53, 181, 23, 14, muted);
-            mode = Choice(settings, 17, 80, 116, "自动模式", "后台模式", "前台模式");
-            product = Choice(settings, 146, 80, 184, Reader.DefaultItem, "八音窍", "岁华·景星现");
+            Caption(settings, "运行模式", 16, 53, 93, 23, 14, muted);
+            Caption(settings, "分类", 116, 53, 65, 23, 14, muted);
+            Caption(settings, "目标商品", 192, 53, 138, 23, 14, muted);
+            mode = Choice(settings, 17, 80, 93, "自动模式", "后台模式", "前台模式");
+            category = Choice(settings, 117, 80, 68, "自动", "珍品");
+            product = Choice(settings, 193, 80, 137, Reader.DefaultItem, "八音窍", "岁华·景星现");
             product.DropDownStyle = ComboBoxStyle.DropDown;
             product.MaxLength = 32;
             Caption(settings, "价格条件", 16, 119, 92, 23, 14, muted);
@@ -206,6 +210,7 @@ namespace YanYun
             tips.SetToolTip(mode, "自动模式跟随燕云窗口焦点切换前后台，不主动切回。允许遮挡，请勿最小化游戏。");
             tips.SetToolTip(delay, "从 Q 开始计时，单条 70 秒，连抢仅首次静候。");
             tips.SetToolTip(product, "选择商品或输入商品全名，切换商品后请重新设置金额。");
+            tips.SetToolTip(category, "自动查找未命中会转到珍品外观。选「珍品」可直接进入该分类查找。");
             tips.SetToolTip(suggested, "将刷新间隔设为 1050 ms");
             this.logDirectory = logDirectory;
             log = new RunLog(logDirectory, new Progress<string>(message => Text = "燕云 · 抢购助手 | " + message));
@@ -237,6 +242,10 @@ namespace YanYun
                 if (!showStatus.Checked) overlay.Hide();
             };
             start.Click += Start;
+            Shown += async delegate {
+                ShowStartupNotice();
+                if (!IsDisposed && !Disposing) await CheckUpdates(true);
+            };
             stop.Click += delegate { if (active != null) active.Stop(); };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
@@ -449,7 +458,7 @@ namespace YanYun
         private void SetRunning(bool running)
         {
             checkUpdates.Enabled = !running && !checking;
-            mode.Enabled = delay.Enabled = adaptive.Enabled = suggested.Enabled = !running;
+            mode.Enabled = category.Enabled = delay.Enabled = adaptive.Enabled = suggested.Enabled = !running;
             minimum.Enabled = !running && compare.SelectedIndex == 1;
             product.Enabled = amount.Enabled = compare.Enabled = repeat.Enabled = !running;
             autoReturn.Enabled = !running;
@@ -461,7 +470,57 @@ namespace YanYun
             stop.ForeColor = running ? Color.White : muted;
         }
 
-        private async void CheckUpdates(object sender, EventArgs args)
+        private Form Dialog(string title, int height)
+        {
+            return new Form { Text = title, ClientSize = new Size(508, height), Font = Font, Icon = Icon,
+                StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false, AutoScaleMode = AutoScaleMode.None,
+                BackColor = panelColor, ForeColor = ink };
+        }
+
+        private void ShowStartupNotice()
+        {
+            using (var dialog = Dialog("燕云抢购助手 · 启动提醒", 264))
+            using (var identity = WindowsIdentity.GetCurrent())
+            {
+                bool admin = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+                Bold(Caption(dialog, admin ? "管理员权限已启用" : "请以管理员身份运行", 24, 15, 460, 35,
+                    20, admin ? Color.LightGreen : Color.Gold));
+                Caption(dialog, admin ? "当前已获得管理员权限，无需重新打开。" :
+                    "若游戏截图失败，请退出助手，右键 YanYun.exe，\r\n选择「以管理员身份运行」。", 24, 54, 460, 52, 15, ink);
+                Bold(Caption(dialog, "请先收藏目标商品", 24, 116, 460, 34, 20, Color.Gold));
+                Caption(dialog, "在游戏交易页点击商品星标，确认已加入「我的关注」。", 24, 153, 460, 34, 15, ink);
+                var ok = ActionButton(dialog, "知道了", 174, 205, 160, 39, blue, Color.White);
+                ok.DialogResult = DialogResult.OK;
+                dialog.AcceptButton = ok;
+                dialog.ShowDialog(this);
+            }
+        }
+
+        private void ShowPendingUpdate()
+        {
+            if (pendingUpdate == null || active != null || closing || IsDisposed || Disposing) return;
+            var release = pendingUpdate;
+            pendingUpdate = null;
+            using (var dialog = Dialog("发现新版本", 325))
+            {
+                Bold(Caption(dialog, "燕云抢购助手 " + release.Tag + " 已发布", 20, 10, 465, 40, 19, ice));
+                dialog.Controls.Add(new TextBox { Bounds = new Rectangle(20, 58, 468, 146), ReadOnly = true,
+                    Multiline = true, ScrollBars = ScrollBars.Vertical, BackColor = field, ForeColor = ink,
+                    Text = String.IsNullOrWhiteSpace(release.Notes) ? "发布者未填写更新说明。" : release.Notes });
+                Caption(dialog, "「立即更新」会打开 GitHub 发布页，请手动下载并替换程序。", 20, 212, 470, 32, 14, muted);
+                var later = ActionButton(dialog, "稍后提醒", 206, 262, 130, 40, field, ice);
+                var download = ActionButton(dialog, "立即更新", 350, 262, 138, 40, blue, Color.White);
+                later.DialogResult = DialogResult.Cancel;
+                download.DialogResult = DialogResult.OK;
+                dialog.CancelButton = later;
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                try { Process.Start(new ProcessStartInfo(UpdateCheck.ReleasePage(release.Tag)) { UseShellExecute = true }); }
+                catch (Exception ex) { MessageBox.Show(this, ex.Message, "无法打开发布页"); }
+            }
+        }
+
+        private async Task CheckUpdates(bool automatic)
         {
             if (checking || active != null) return;
             checking = true;
@@ -469,24 +528,26 @@ namespace YanYun
             checkUpdates.Text = "检查中…";
             try
             {
-                string tag = await UpdateCheck.LatestTagAsync();
+                var release = await UpdateCheck.LatestAsync();
                 if (IsDisposed || Disposing) return;
+                string tag = release.Tag;
                 bool newer = UpdateCheck.IsNewer(tag, UpdateCheck.CurrentTag);
                 string message = "当前版本 " + UpdateCheck.CurrentTag + "，最新正式版 " + tag + "。";
                 if (!newer) message += "无需更新。";
                 log.Write(message);
-                if (active != null) return;
-                if (!newer) MessageBox.Show(this, message, "检查更新");
-                else if (MessageBox.Show(this, message + "\r\n打开 GitHub 发布页下载 YanYun.exe？",
-                    "发现新版本", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
-                    Process.Start(new ProcessStartInfo(UpdateCheck.ReleasePage(tag)) { UseShellExecute = true });
+                if (newer)
+                {
+                    pendingUpdate = release;
+                    ShowPendingUpdate();
+                }
+                else if (!automatic && active == null) MessageBox.Show(this, message, "检查更新");
             }
             catch (Exception ex)
             {
                 if (IsDisposed || Disposing) return;
                 string error = ex is TaskCanceledException ? "连接 GitHub 超时，请稍后重试。" : ex.Message;
                 log.Write("检查更新失败 " + error);
-                if (active == null) MessageBox.Show(this, error, "检查更新失败");
+                if (!automatic && active == null) MessageBox.Show(this, error, "检查更新失败");
             }
             finally
             {
@@ -521,6 +582,7 @@ namespace YanYun
             decimal floor = compare.SelectedIndex == 1 ? minimum.Value : 0;
             if (floor > amount.Value) { stats.Text = "最低价格不能高于最高价格。"; return; }
             WindowMode selectedMode = (WindowMode)mode.SelectedIndex;
+            bool rareFirst = category.SelectedIndex == 1;
             bool forceFront = selectedMode == WindowMode.Foreground;
             Cycle cycle = null;
             displayCycle = null;
@@ -547,7 +609,7 @@ namespace YanYun
                 loop = new MonitorLoop(cycle, () => window.Ready, session.Inspect, log.Write,
                     report => {
                         Func<bool> interrupted = () => paused() || !window.Ready;
-                        new MarketNavigation(item).Enter(window, interrupted, report);
+                        new MarketNavigation(item, rareFirst).Enter(window, interrupted, report);
                         session.VerifySort(interrupted, report);
                     }, window.IdleRemaining, resume ? (Action)window.RestoreAfterIdle : null);
                 active = loop;
@@ -601,6 +663,7 @@ namespace YanYun
                 active = null;
                 SetRunning(false);
                 if (closing) Close();
+                else ShowPendingUpdate();
             }
         }
     }

@@ -13,15 +13,16 @@ namespace YanYun
 {
     public static class UpdateCheck
     {
-        public const string Number = "1.1";
+        public const string Number = "1.2";
         public const string CurrentTag = "v" + Number;
         private const string Repository = "mmingtao0-source/YanYun";
         private const string Latest = "https://api.github.com/repos/" + Repository + "/releases/latest";
 
         [DataContract]
-        private sealed class Release
+        public sealed class Release
         {
             [DataMember(Name = "tag_name")] public string Tag { get; set; }
+            [DataMember(Name = "body")] public string Notes { get; set; }
             [DataMember(Name = "draft", IsRequired = true)] public bool Draft { get; set; }
             [DataMember(Name = "prerelease", IsRequired = true)] public bool Prerelease { get; set; }
         }
@@ -46,7 +47,7 @@ namespace YanYun
             return "https://github.com/" + Repository + "/releases/tag/" + tag;
         }
 
-        public static string ReadTag(string json)
+        public static Release ReadRelease(string json)
         {
             Release release;
             try
@@ -62,10 +63,10 @@ namespace YanYun
             if (release == null || release.Draft || release.Prerelease)
                 throw new InvalidDataException("未找到正式发布的版本。");
             ParseVersion(release.Tag);
-            return release.Tag;
+            return release;
         }
 
-        public static async Task<string> LatestTagAsync()
+        public static async Task<Release> LatestAsync()
         {
             using (var client = new HttpClient(new HttpClientHandler {
                 SslProtocols = SslProtocols.Tls12, UseCookies = false, AllowAutoRedirect = false }))
@@ -80,7 +81,7 @@ namespace YanYun
                         throw new InvalidDataException("暂未找到公开正式版，请确认仓库已公开并发布了 Release。");
                     if (!response.IsSuccessStatusCode)
                         throw new InvalidDataException("GitHub 请求失败（HTTP " + (int)response.StatusCode + "），请稍后重试。");
-                    return ReadTag(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
+                    return ReadRelease(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
                 }
             }
         }

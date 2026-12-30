@@ -6,16 +6,19 @@ using System.Threading;
 namespace YanYun
 {
     public enum EntryStep { Back, Shop, Trade, Appearance, Recommended, Favorites, FavoritesTab,
-        SelectItem, OpenListings, PublicTab, Ready, Unclear, DailyClaim, ProductCard, SearchGrid }
+        SelectItem, OpenListings, PublicTab, Ready, Unclear, DailyClaim, ProductCard, SearchGrid,
+        RareTab, RareGrid }
 
     // Entry and recovery only. No refresh, purchase or confirmation keys here.
     public sealed class MarketNavigation
     {
         private readonly Reader reader;
+        private bool seekRare;
 
-        public MarketNavigation(string item = Reader.DefaultItem)
+        public MarketNavigation(string item = Reader.DefaultItem, bool rareFirst = false)
         {
             reader = new Reader(item);
+            seekRare = rareFirst;
         }
 
         // The active tab has gold lettering. Check only after identifying its tab bar by text.
@@ -37,26 +40,49 @@ namespace YanYun
             return Identify(frame, out unused);
         }
 
+        // Hover can color the text before a click. Require the active tab's underline.
+        private static bool RareSelected(Bitmap frame)
+        {
+            for (int y = 273; y <= 278; y++)
+            {
+                int gold = 0;
+                for (int x = 740; x < 890; x += 10)
+                {
+                    Color p = frame.GetPixel(x * frame.Width / 2560, y * frame.Height / 1440);
+                    if (p.R > 125 && p.R - p.B > 40 && ++gold >= 10) return true;
+                }
+            }
+            return false;
+        }
+
         public EntryStep Identify(Bitmap frame, out Point position)
         {
             position = Point.Empty;
             if (reader.IsDailyClaim(frame)) return EntryStep.DailyClaim;
-            if (reader.Region(frame, 1100, 40, 290, 80, 2).Contains("交易充值"))
+            if (reader.Region(frame, 1100, 40, 290, 80, 2).Contains("交易充值") ||
+                reader.Region(frame, 1100, 40, 290, 80, 1).Contains("交易充值"))
             {
                 if (!Selected(frame, 1128, 65, 85)) return EntryStep.Trade;
-                if (reader.Region(frame, 465, 200, 725, 78, 1).Contains("外观推荐"))
+                string categories = reader.Region(frame, 465, 200, 725, 78, 1);
+                bool rare = categories.Contains("珍品外观") ||
+                    reader.Region(frame, 700, 196, 218, 82, 2) == "珍品外观";
+                if (categories.Contains("外观推荐") || rare)
                 {
-                    if (!Selected(frame, 498, 221, 170)) return EntryStep.Recommended;
+                    bool onRare = rare && RareSelected(frame);
+                    if (!onRare && seekRare) return rare ? EntryStep.RareTab : EntryStep.Unclear;
+                    if (!onRare && !Selected(frame, 498, 221, 170)) return EntryStep.Recommended;
                     Point favorites;
                     position = reader.FindMarketLabel(frame, out favorites);
+                    if (position.IsEmpty && onRare) position = reader.FindRareTitle(frame);
                     if (!position.IsEmpty) return EntryStep.ProductCard;
+                    if (onRare) return EntryStep.RareGrid;
                     // Keep the original favorite route as a fallback for the original item only.
                     if (reader.Item == Reader.DefaultItem && !favorites.IsEmpty)
                     {
                         position = favorites;
                         return EntryStep.Favorites;
                     }
-                    return EntryStep.SearchGrid;
+                    return rare ? EntryStep.RareTab : EntryStep.SearchGrid;
                 }
                 return EntryStep.Appearance;
             }
@@ -68,6 +94,7 @@ namespace YanYun
             string header = reader.Region(frame, 180, 40, 430, 82, 1);
             if (header.Contains("我的关注") && header.Contains("心愿单"))
             {
+                if (seekRare) return EntryStep.Back;
                 if (!Selected(frame, 205, 65, 165)) return EntryStep.FavoritesTab;
                 if (!target) return reader.Item == Reader.DefaultItem ? EntryStep.SelectItem : EntryStep.Back;
                 // The market's actual 购买 button occupies the same position.
@@ -97,6 +124,7 @@ namespace YanYun
                 case EntryStep.Trade: action = "切换到交易"; return new Point(1170, 85);
                 case EntryStep.Appearance: action = "切换到外观"; return new Point(210, 265);
                 case EntryStep.Recommended: action = "切换到外观推荐"; return new Point(575, 240);
+                case EntryStep.RareTab: action = "切换到珍品外观"; return new Point(810, 240);
                 case EntryStep.ProductCard: action = "打开" + reader.Item; return position;
                 case EntryStep.Favorites: action = "打开我的关注"; return position;
                 case EntryStep.FavoritesTab: action = "切换到我的关注"; return new Point(283, 85);
@@ -126,6 +154,23 @@ namespace YanYun
             return true;
         }
 
+        public static bool ShouldTryRare(EntryStep step, int attempts)
+        {
+            return attempts >= 3 && (step == EntryStep.Favorites || step == EntryStep.FavoritesTab ||
+                step == EntryStep.SelectItem || step == EntryStep.Recommended || step == EntryStep.ProductCard ||
+                step == EntryStep.OpenListings);
+        }
+
+        public static bool ContinueSearch(ref bool up, ref int unchanged, int scrolls)
+        {
+            if (up && (unchanged >= 5 || scrolls >= 48))
+            {
+                up = false;
+                unchanged = 0;
+            }
+            return unchanged < 5 && scrolls < 144;
+        }
+
         private bool StillAt(Bitmap frame, EntryStep step, Point position)
         {
             Point current;
@@ -143,7 +188,8 @@ namespace YanYun
             Point previousPosition = Point.Empty;
             var sinceClick = Stopwatch.StartNew();
             bool opened = false, claimed = false;
-            for (int scan = 0; scan < 40 + scrolls && !stopped(); scan++)
+            int scans = 0;
+            while (++scans <= 100 && !stopped())
             {
                 Rectangle area = game.NavigationBounds();
                 if (area.IsEmpty && stopped()) return;
@@ -155,7 +201,7 @@ namespace YanYun
                 {
                     if (frame.Size != area.Size) throw new InvalidOperationException("游戏窗口尺寸已变化。");
                     step = Identify(frame, out position);
-                    if (step == EntryStep.SearchGrid) grid = GridSample(frame);
+                    if (step == EntryStep.SearchGrid || step == EntryStep.RareGrid) grid = GridSample(frame);
                 }
                 if (stopped()) return;
                 if (game.NavigationBounds() != area) throw new InvalidOperationException("游戏已切出或移动，停止导航。");
@@ -168,23 +214,33 @@ namespace YanYun
                     continue;
                 }
                 if (step == EntryStep.Ready) { report("已确认" + reader.Item + "公示页"); return; }
-                if (step == EntryStep.SearchGrid && !opened)
+                if (step == EntryStep.RareTab || step == EntryStep.RareGrid ||
+                    (step == EntryStep.Back && (sent == EntryStep.Favorites || sent == EntryStep.SelectItem)))
+                    seekRare = true;
+                if (grid != null && !opened)
                 {
                     unchanged = SameGrid(lastGrid, grid) ? unchanged + 1 : 0;
-                    if (up && (unchanged >= 2 || scrolls >= 16))
+                    if (!ContinueSearch(ref up, ref unchanged, scrolls))
                     {
-                        up = false;
-                        unchanged = 0;
+                        if (step == EntryStep.RareGrid)
+                            throw new InvalidOperationException("珍品外观未找到「" + reader.Item + "」，请检查全名或手动打开公示页。");
+                        seekRare = true;
+                        scrolls = unchanged = 0;
+                        up = true;
+                        lastGrid = null;
+                        previous = null;
+                        report("外观推荐未找到，转到珍品外观");
+                        continue;
                     }
-                    if (unchanged >= 2 || scrolls >= 48)
-                        throw new InvalidOperationException("外观推荐未找到「" + reader.Item + "」，请检查全名或手动打开公示页。");
-                    report((up ? "向上找 " : "向下找 ") + reader.Item + " " + (scrolls + 1));
-                    if (game.ScrollMarket(area, up, stopped, frame => Identify(frame) == EntryStep.SearchGrid))
+                    report((seekRare ? "珍品外观 " : "外观推荐 ") + (up ? "向上找 " : "向下找 ") +
+                        reader.Item + " " + (scrolls + 1));
+                    if (game.ScrollMarket(area, up, stopped, frame => Identify(frame) == step))
                     {
+                        scans--;
                         scrolls++;
                         lastGrid = grid;
                     }
-                    for (int i = 0; i < 12 && !stopped(); i++) Thread.Sleep(50);
+                    for (int i = 0; i < 22 && !stopped(); i++) Thread.Sleep(50);
                     continue;
                 }
                 if (step == EntryStep.DailyClaim)
@@ -198,7 +254,15 @@ namespace YanYun
                     continue;
                 }
                 // Allow the UI to settle, then retry only a freshly confirmed destination.
-                if ((opened && step != EntryStep.PublicTab && step != EntryStep.OpenListings) ||
+                if (opened && (step == EntryStep.Back || grid != null || step == EntryStep.RareTab) &&
+                    sinceClick.ElapsedMilliseconds >= 2500)
+                {
+                    opened = false;
+                    seekRare = true;
+                    previous = null;
+                    continue;
+                }
+                if ((opened && step != EntryStep.PublicTab && step != EntryStep.OpenListings && step != EntryStep.ProductCard) ||
                     (sent == step && step != EntryStep.Back && sinceClick.ElapsedMilliseconds < 2000))
                 {
                     Thread.Sleep(160);
@@ -217,12 +281,25 @@ namespace YanYun
                     string action;
                     Point point = Destination(step, position, out action);
                     if (sent != step) attempts = 0;
-                    if (++attempts > 3)
-                        throw new InvalidOperationException(action + "连续三次未生效，请检查页面和关注列表。");
-                    report(attempts == 1 ? action : action + " 重试 " + attempts + "/3");
+                    if (!seekRare && ShouldTryRare(step, attempts))
+                    {
+                        report("未能打开「" + reader.Item + "」，改从珍品外观查找");
+                        seekRare = true;
+                        opened = false;
+                        previous = sent = null;
+                        attempts = scrolls = unchanged = 0;
+                        up = true;
+                        lastGrid = null;
+                        continue;
+                    }
+                    int limit = step == EntryStep.RareTab || (seekRare && step == EntryStep.ProductCard) ? 6 : 3;
+                    if (++attempts > limit)
+                        throw new InvalidOperationException(action + "未生效，请检查页面或手动打开目标公示页。");
+                    report(attempts == 1 ? action : action + " 重试 " + attempts + "/" + limit);
                     Func<Bitmap, bool> verify = null;
                     if (step == EntryStep.OpenListings || step == EntryStep.PublicTab ||
-                        step == EntryStep.Favorites || step == EntryStep.ProductCard || attempts > 1)
+                        step == EntryStep.Favorites || step == EntryStep.ProductCard || step == EntryStep.RareTab ||
+                        step == EntryStep.SelectItem || attempts > 1)
                         verify = frame => StillAt(frame, step, position);
                     if (!game.Click(area, point.X, point.Y, stopped, verify))
                     {
