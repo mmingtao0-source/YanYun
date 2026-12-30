@@ -14,6 +14,7 @@ namespace YanYun
         public int Mode, Category, Compare, Interval, Space, Delay, Idle;
         public decimal Floor, Amount;
         public bool Adaptive, Repeat, Overlay, Across, Return;
+        public int OverlayOpacity;
         // Older settings have no opt-out and keep automatic claiming enabled.
         public bool DisableAutoClaim;
         public long LastCheckUtc;

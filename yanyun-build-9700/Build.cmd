@@ -4,7 +4,7 @@ cd /d "%~dp0"
 set "FX=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319"
 set "MD=%SystemRoot%\System32\WinMetadata"
 "%FX%\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /win32icon:YanYun.ico /out:YanYun.exe ^
- /r:System.Net.Http.dll,System.Runtime.Serialization.dll ^
+ /resource:Moon.png,Moon.png /r:System.Net.Http.dll,System.Runtime.Serialization.dll ^
  /r:System.Windows.Forms.dll,System.Drawing.dll,System.Runtime.dll,System.Runtime.WindowsRuntime.dll,System.Threading.Tasks.dll,System.Collections.dll ^
  /r:"%MD%\Windows.Foundation.winmd" /r:"%MD%\Windows.Media.winmd" /r:"%MD%\Windows.Graphics.winmd" ^
  /r:"%MD%\Windows.Storage.winmd" /r:"%MD%\Windows.Globalization.winmd" GameWindow.cs MarketNavigation.cs MonitorLoop.cs Launcher.cs RunLog.cs StatusOverlay.cs MarketSession.cs UpdateCheck.cs LocalData.cs

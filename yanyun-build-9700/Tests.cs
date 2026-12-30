@@ -37,6 +37,55 @@ public static class Tests
         return row;
     }
 
+    private static void CheckOverlay()
+    {
+        var view = new OverlayView();
+        view.Update(null, null, "等待启动", false, false, 0);
+        Check(!view.Expand && view.Value == "待机", "overlay starts compact");
+        string keys = "";
+        var cycle = new Cycle(k => keys += k, false, 8, 10000M, true);
+        var rows = PublicThree("00:08", "00:08", "00:09");
+        cycle.Observe(rows, 100);
+        view.Update(cycle, rows, cycle.Status, true, false, 100);
+        Check(view.Count == 3 && view.Value == "00:08" && !view.Expand, "eight minutes is not eight seconds");
+        cycle.Observe(Row("00:00", 10001M), 200);
+        view.Update(cycle, rows, cycle.Status, true, false, 200);
+        Check(!view.Expand && keys == "", "out of range never opens an imminent alert");
+        cycle.Observe(Row("00:00", 9072M), 300);
+        view.Update(cycle, null, cycle.Status, true, false, 300);
+        Check(view.Expand && keys == "", "imminent alert needs no keypress");
+        view.Update(cycle, rows, "已暂停", true, true, 301);
+        Check(!view.Expand && view.Value == "暂停" && view.Rows == null, "pause hides old prices and time");
+
+        cycle = new Cycle(k => keys += k, false, 8, 10000M, true);
+        cycle.Observe(PublicThree("00:02", "00:02", "00:02"), 0);
+        cycle.Observe(PublicThree("00:02", "00:02", "00:02"), 100);
+        rows = PublicThree("00:01", "00:01", "00:02");
+        cycle.Observe(rows, 1000);
+        cycle.Observe(rows, 1200);
+        view.Update(cycle, null, cycle.Status, true, false, 51000);
+        Check(view.Expand && view.Current == 1 && view.Count == 3 && view.Rows == rows &&
+            view.Header.Contains("约10秒") && keys == "Q", "actual group and calibrated seconds use trigger data");
+        cycle.Observe(new Reading { Page = MarketPage.OnSale, Price = 9624.4M }, 61000);
+        cycle.Tick(61000);
+        cycle.Observe(new Reading { Page = MarketPage.OnSale, Result = "失之交臂" }, 62000);
+        view.Update(cycle, null, cycle.Status, true, false, 62000);
+        Check(view.Result && view.Current == 2 && view.Value == "错过", "miss and next item are separate");
+        view.Update(cycle, null, cycle.Status, true, false, 65000);
+        Check(!view.Result && view.Expand && view.Current == 2, "miss clears during active group");
+        cycle.Observe(new Reading { Overlay = MarketOverlay.Reward }, 65100);
+        view.Update(cycle, null, cycle.Status, false, false, 90000);
+        Check(view.Result && view.Expand && view.Value == "成功", "late reward corrects miss and stays after stop");
+        var next = new Cycle(k => { }, false, 8, 10000M, true);
+        view.Update(next, null, next.Status, true, false, 0);
+        Check(!view.Result && !view.Expand, "new session clears previous result");
+        Trigger(next, 9072M, 2000);
+        view.Update(next, null, next.Status, true, false, 2100);
+        Check(view.Expand && view.Count == 1 && !view.Header.Contains("秒"), "uncalibrated sale has no invented seconds");
+        view.Update(next, null, "已停止", false, false, 0);
+        Check(!view.Expand && view.Value == "停止", "stopped buying is not live");
+    }
+
     private static void CheckAfternoonGroup()
     {
         // Relative to 13:59:00. Observed transitions and first miss from the 14:00 run.
@@ -906,12 +955,20 @@ public static class Tests
         Check(UpdateCheck.ReadRelease(json.Replace("{", "{\"body\":\"更新内容\",")).Notes == "更新内容",
             "show release notes as text");
         Check(tag == "v1.2", "read release tag");
+        var renamed = UpdateCheck.ReadRelease(json.Replace("{", "{\"name\":\"燕云抢购助手 v1.1.1\","));
+        Check(renamed.DisplayVersion == "v1.1.1" && renamed.Tag == "v1.2", "renamed release keeps its update tag");
+        Check(UpdateCheck.ReadRelease(json).DisplayVersion == tag, "missing release title falls back to tag");
+        Check(new UpdateCheck.Release { Tag = UpdateCheck.CurrentTag }.DisplayVersion == UpdateCheck.DisplayVersion &&
+            UpdateCheck.IsNewer(UpdateCheck.CurrentTag, "v1.5"), "display version does not roll back installer version");
         Check(UpdateCheck.ReleasePage(tag) == "https://github.com/mmingtao0-source/YanYun/releases/tag/v1.2",
             "only open the configured GitHub release");
         string assetJson = @"{""tag_name"":""v99.0"",""draft"":false,""prerelease"":false,""assets"":[{
             ""name"":""YanYun.exe"",""size"":3,""state"":""uploaded"",
             ""digest"":""sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad""}]}";
         var asset = UpdateCheck.Installer(UpdateCheck.ReadRelease(assetJson));
+        var future = UpdateCheck.ReadRelease(assetJson.Replace("{\"tag_name\"", "{\"name\":\"燕云抢购助手 v1.2.1 · 测试\",\"tag_name\""));
+        Check(future.DisplayVersion == "v1.2.1" && future.Tag == "v99.0" &&
+            UpdateCheck.Installer(future).Name == "YanYun.exe", "future releases update by tag despite lower display number");
         UpdateCheck.Verify(asset, new byte[] { 97, 98, 99 });
         Check(asset.Name == "YanYun.exe" && asset.Size == 3, "verified release asset");
         foreach (var invalid in new[] { assetJson.Replace("YanYun.exe", "other.exe"),
@@ -1027,8 +1084,10 @@ public static class Tests
         {
             s.Save(file);
             s.Amount = 9500.5M;
+            s.OverlayOpacity = 82;
             s.Save(file);
             var saved = LocalSettings.Load(file);
+            Check(saved.OverlayOpacity == 82, "overlay opacity survives restart");
             Check(!saved.DisableAutoClaim, "monthly pass claim enabled by default");
             s.DisableAutoClaim = true;
             s.Save(file);
@@ -1100,6 +1159,7 @@ public static class Tests
         Check(activity.Update(true, 8500, 10501, false, 3000) > 0, "held button");
         Check(activity.Update(false, 8500, 10502, false, 3000) == 0, "blur clears pause immediately");
         CheckVersionOne();
+        CheckOverlay();
         CheckNavigation();
         CheckCompeting();
         CheckAfternoonGroup();

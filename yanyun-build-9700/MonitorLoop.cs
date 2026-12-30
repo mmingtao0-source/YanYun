@@ -37,6 +37,9 @@ namespace YanYun
         public int Warnings { get; private set; }
         public string Timing { get; private set; }
         public int ListingNumber { get { return groupIndex + 1; } }
+        internal int ListingCount { get { var group = groupDue; return group == null ? 1 : group.Length; } }
+        internal Reading TriggerRows { get; private set; }
+        internal long EstimatedDueMs { get; private set; }
         public long SilenceLeft { get { return Buying ? Math.Max(0, startKeys - roundStarted - RoundMilliseconds) : 0; } }
         public bool Locked { get { return Buying || Returning || eligibleFrames > 0; } }
         private const int MinimumSaleMs = 70000;
@@ -126,6 +129,7 @@ namespace YanYun
             Clock = "--:--";
             FirstRow = null;
             Timing = null;
+            EstimatedDueMs = 0;
         }
 
         public bool Eligible(decimal? price)
@@ -218,12 +222,15 @@ namespace YanYun
                 historyPrice = frame.Price;
             }
             Timing = null;
+            EstimatedDueMs = 0;
             if (frame.PublicClocks == null) return;
             for (int i = 0; i < Math.Min(history.Length, frame.PublicClocks.Length); i++)
                 history[i].Track(ParseClockMinutes(frame.PublicClocks[i]), scanned);
             int minutes = ParseClockMinutes(frame.Clock);
             if (minutes < 0 || !frame.Price.HasValue) return;
             long due = history[0].Due(minutes, scanned);
+            // The upper bound alone is not a seconds estimate. Keep the calibrated time through Q.
+            if (due < scanned + minutes * 60000L) EstimatedDueMs = due;
             DateTime latest = DateTime.Now.AddMilliseconds(due - scanned);
             Timing = due < scanned + minutes * 60000L
                 ? "校时预计 " + latest.ToString("HH:mm:ss") : minutes == 0 ? "即将上架" :
@@ -454,6 +461,7 @@ namespace YanYun
                 }
                 Returning = false;
                 groupDue = null;
+                TriggerRows = null;
                 GroupDecision = null;
             }
 
@@ -528,6 +536,7 @@ namespace YanYun
                 return;
             }
             groupDue = GroupSchedule(previousEligible, frame, scanStarted ?? now);
+            TriggerRows = frame;
             ClearHistory();
             groupIndex = 0;
             confirmed = attempted = priceBlocked = priceConflict = sawWaiting = false;
@@ -875,9 +884,12 @@ namespace YanYun
             }
         }
 
+        private readonly Stopwatch watch = new Stopwatch();
+        internal long ElapsedMs { get { return watch.ElapsedMilliseconds; } }
+
         public void Run(Action<string, string, string> update)
         {
-            var watch = Stopwatch.StartNew();
+            watch.Restart();
             long nextFrame = 0, nextUpdate = 0, scanStarted = 0;
             Task<Reading> pending = null;
             bool fastTimer = false;

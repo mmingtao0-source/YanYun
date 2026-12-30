@@ -13,7 +13,7 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyProduct("燕云抢购助手")]
 [assembly: System.Reflection.AssemblyVersion(YanYun.UpdateCheck.Number)]
 [assembly: System.Reflection.AssemblyFileVersion(YanYun.UpdateCheck.Number)]
-[assembly: System.Reflection.AssemblyInformationalVersion(YanYun.UpdateCheck.CurrentTag)]
+[assembly: System.Reflection.AssemblyInformationalVersion(YanYun.UpdateCheck.DisplayVersion)]
 
 namespace YanYun
 {
@@ -38,6 +38,8 @@ namespace YanYun
         private readonly CheckBox repeat, autoReturn, autoClaim;
         private readonly StatusOverlay overlay;
         private Cycle displayCycle;
+        private Reading displayRows;
+        private readonly NumericUpDown overlayOpacity;
         private readonly NumericUpDown speed, amount, refreshInterval, idleSeconds;
         private readonly ComboBox compare, refreshKey, category, product;
         private readonly Button start, stop, pause, checkUpdates, selfCheck, overview;
@@ -88,7 +90,7 @@ namespace YanYun
 
         public Launcher(string logDirectory)
         {
-            Text = "燕云 · 抢购助手 " + UpdateCheck.CurrentTag;
+            Text = "燕云 · 抢购助手 " + UpdateCheck.DisplayVersion;
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -193,9 +195,12 @@ namespace YanYun
             settings.Controls.Add(suggested);
             repeat = Toggle(settings, "成功后继续监测", 654, 95, 188, false);
             autoClaim = Toggle(settings, "自动领取月卡", 654, 19, 188, true);
-            showStatus = Toggle(settings, "悬浮窗", 24, 319, 110, false);
+            showStatus = Toggle(settings, "悬浮球", 24, 319, 110, false);
             across = Toggle(settings, "跨窗口显示", 141, 319, 138, true);
             var reset = ActionButton(settings, "位置复位", 285, 320, 123, 30, Color.White, ink);
+            Caption(settings, "不透明度", 24, 362, 73, 30, 14, muted);
+            overlayOpacity = Number(settings, 101, 363, 68, 60, 100, 94);
+            Caption(settings, "%    单击看详情，拖动可移位", 175, 362, 237, 30, 14, muted);
             autoReturn = Toggle(settings, "空闲", 462, 330, 93, true);
             idleSeconds = Number(settings, 556, 332, 80, 3, 600, 3);
             idleLabel = Caption(settings, "秒后切回燕云", 650, 330, 172, 32, 14, muted);
@@ -331,7 +336,7 @@ namespace YanYun
             log.Display = displayLog;
             overlay = new StatusOverlay(logDirectory, log.Write);
             reset.Click += delegate { overlay.ResetPosition(); };
-            tips.SetToolTip(reset, "拖动悬浮窗左侧手柄移动，点击此按钮恢复默认位置。");
+            tips.SetToolTip(reset, "将悬浮球移回右上角。详情区可穿透点击。");
             log.Write("助手启动 " + UpdateCheck.CurrentTag);
             totalsFile = Path.Combine(logDirectory, "statistics.json");
             try
@@ -355,8 +360,8 @@ namespace YanYun
                 overlayTimer.Interval = target == null ? 1000 : 100;
                 var bounds = target == null ? Rectangle.Empty : target.VisibleBounds();
                 if (across.Checked && bounds.IsEmpty) bounds = Screen.FromControl(this).WorkingArea;
-                overlay.UpdateStatus(bounds,
-                    state.Text, displayCycle, active != null);
+                overlay.UpdateStatus(bounds, state.Text, displayCycle, displayRows, active,
+                    (int)overlayOpacity.Value);
             };
             showStatus.CheckedChanged += delegate
             {
@@ -401,7 +406,7 @@ namespace YanYun
 
         private static string ConnectionText(GameWindow window)
         {
-            return "版本  " + UpdateCheck.CurrentTag + "\r\n" +
+            return "版本  " + UpdateCheck.DisplayVersion + "\r\n" +
                 (window == null ? "游戏未连接" : window.Description.Replace("     ", "\r\n"));
         }
 
@@ -437,6 +442,7 @@ namespace YanYun
             repeat.Checked = s.Repeat;
             autoClaim.Checked = !s.DisableAutoClaim;
             across.Checked = s.Across;
+            if (s.OverlayOpacity >= 60 && s.OverlayOpacity <= 100) overlayOpacity.Value = s.OverlayOpacity;
             showStatus.Checked = s.Overlay;
             autoReturn.Checked = s.Return;
             idleSeconds.Value = s.Idle;
@@ -460,6 +466,7 @@ namespace YanYun
             s.DisableAutoClaim = !autoClaim.Checked;
             s.Across = across.Checked;
             s.Overlay = showStatus.Checked;
+            s.OverlayOpacity = (int)overlayOpacity.Value;
             s.Return = autoReturn.Checked;
             s.Idle = (int)idleSeconds.Value;
             try { s.Save(settingsFile); }
@@ -473,7 +480,7 @@ namespace YanYun
 
         }
 
-        private static GraphicsPath Rounded(Rectangle rect, int radius)
+        internal static GraphicsPath Rounded(Rectangle rect, int radius)
         {
             var path = new GraphicsPath();
             int d = radius * 2;
@@ -890,6 +897,7 @@ namespace YanYun
         private void UpdateBoard(MarketSession session, Cycle cycle)
         {
             var rows = session.Listings;
+            displayRows = rows;
             int count = ShowPreview(cycle, rows);
             bool paused = active != null && active.Paused;
             sortStatus.Text = paused ? "已暂停，显示上次采样" : session.Page + "   /   " + session.Verification;
@@ -1371,7 +1379,7 @@ namespace YanYun
             pendingUpdate = null;
             using (var dialog = Dialog("发现新版本", 325))
             {
-                Bold(Caption(dialog, "燕云抢购助手 " + release.Tag + " 已发布", 20, 10, 465, 40, 19, ink));
+                Bold(Caption(dialog, "燕云抢购助手 " + release.DisplayVersion + " 已发布", 20, 10, 465, 40, 19, ink));
                 dialog.Controls.Add(new TextBox { Bounds = new Rectangle(20, 58, 468, 146), ReadOnly = true,
                     BorderStyle = BorderStyle.None, Multiline = true, ScrollBars = ScrollBars.Vertical, BackColor = field, ForeColor = ink,
                     Text = String.IsNullOrWhiteSpace(release.Notes) ? "发布者未填写更新说明。" : release.Notes });
@@ -1387,7 +1395,7 @@ namespace YanYun
             updating = true;
             start.Enabled = selfCheck.Enabled = checkUpdates.Enabled = false;
             checkUpdates.Text = "更新中…";
-            stats.Text = "正在下载并校验 " + release.Tag + "，请稍候";
+            stats.Text = "正在下载并校验 " + release.DisplayVersion + "，请稍候";
             try
             {
                 byte[] data = await UpdateCheck.DownloadAsync(release);
@@ -1425,7 +1433,7 @@ namespace YanYun
                 if (IsDisposed || Disposing) return;
                 string tag = release.Tag;
                 bool newer = UpdateCheck.IsNewer(tag, UpdateCheck.CurrentTag);
-                string message = "当前版本 " + UpdateCheck.CurrentTag + "，最新正式版 " + tag + "。";
+                string message = "当前版本 " + UpdateCheck.DisplayVersion + "，最新正式版 " + release.DisplayVersion + "。";
                 if (!newer) message += "无需更新。";
                 log.Write(message);
                 if (newer)
@@ -1480,6 +1488,7 @@ namespace YanYun
             bool forceFront = selectedMode == WindowMode.Foreground;
             Cycle cycle = null;
             displayCycle = null;
+            displayRows = null;
             log.Write(String.Format("请求监测 " + UpdateCheck.CurrentTag + " 商品={0} 目标={1}{2:0.0}万 刷新={3}/{4}ms 空格={5}ms 成功后继续={6}",
                 item, compare.SelectedIndex == 1 ? floor + " 至 " : "等于", amount.Value, refreshKey.Text, refreshInterval.Value, speed.Value, repeat.Checked));
             try

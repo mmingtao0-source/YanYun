@@ -17,7 +17,9 @@ namespace YanYun
 {
     public static class UpdateCheck
     {
-        public const string Number = "1.5";
+        // The public version can change independently of the increasing installer tag.
+        public const string DisplayVersion = "v1.2";
+        public const string Number = "1.5.1";
         public const string CurrentTag = "v" + Number;
         private const string Repository = "mmingtao0-source/YanYun";
         private const string Latest = "https://api.github.com/repos/" + Repository + "/releases/latest";
@@ -26,10 +28,21 @@ namespace YanYun
         public sealed class Release
         {
             [DataMember(Name = "tag_name")] public string Tag { get; set; }
+            [DataMember(Name = "name")] public string Title { get; set; }
             [DataMember(Name = "body")] public string Notes { get; set; }
             [DataMember(Name = "draft", IsRequired = true)] public bool Draft { get; set; }
             [DataMember(Name = "prerelease", IsRequired = true)] public bool Prerelease { get; set; }
             [DataMember(Name = "assets")] public Asset[] Assets { get; set; }
+
+            public string DisplayVersion
+            {
+                get
+                {
+                    if (Tag == CurrentTag) return UpdateCheck.DisplayVersion;
+                    var match = Regex.Match(Title ?? "", @"^燕云抢购助手 (v[0-9]+(?:\.[0-9]+){1,3})(?:\s|$)");
+                    return match.Success ? match.Groups[1].Value : Tag;
+                }
+            }
         }
 
         [DataContract]
