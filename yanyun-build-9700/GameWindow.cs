@@ -1,0 +1,1062 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+using Windows.Globalization;
+using Windows.Graphics.Imaging;
+using Windows.Media.Ocr;
+using Windows.Storage.Streams;
+
+namespace YanYun
+{
+    // A foreground session starts with its own input baseline. Never carry
+    // activity from another window into the next public-page confirmation.
+    public sealed class ActivityPause
+    {
+        private uint previous, first, last;
+        private bool focused, tracking, paused;
+
+        public void OwnInput(uint stamp) { previous = stamp; }
+
+        public int Update(bool foreground, uint stamp, uint now, bool held, int idleMs)
+        {
+            if (!foreground || !focused)
+            {
+                focused = foreground;
+                previous = stamp;
+                tracking = paused = false;
+                return 0;
+            }
+            if (stamp != previous || held)
+            {
+                previous = stamp;
+                if (!tracking || unchecked(now - last) > 500) first = now;
+                tracking = true;
+                last = now;
+                if (unchecked(now - first) >= 2000) paused = true;
+            }
+            if (!paused) return 0;
+            uint elapsed = unchecked(now - last);
+            if (elapsed < idleMs) return idleMs - (int)elapsed;
+            tracking = paused = false;
+            return 0;
+        }
+    }
+
+    public enum WindowMode { Automatic, Background, Foreground }
+
+    public sealed class GameWindow
+    {
+        private readonly IntPtr handle;
+        private readonly int processId;
+        private readonly ActivityPause activity = new ActivityPause();
+        private int idleMs = 3000;
+        private bool restoreEnabled;
+
+        private GameWindow(Process game)
+        {
+            handle = game.MainWindowHandle;
+            processId = game.Id;
+        }
+
+        public static GameWindow Find(bool optional = false)
+        {
+            GameWindow found = null;
+            foreach (Process process in Process.GetProcessesByName("yysls"))
+            using (process)
+            {
+                if (process.MainWindowTitle != "燕云十六声" || process.MainWindowHandle == IntPtr.Zero)
+                    continue;
+                if (found != null)
+                {
+                    if (optional) return null;
+                    throw new InvalidOperationException("请只保留一个燕云游戏窗口。");
+                }
+                found = new GameWindow(process);
+            }
+            if (found == null && !optional) throw new InvalidOperationException("请先打开《燕云十六声》PC 客户端。");
+            return found;
+        }
+
+        internal bool Exists
+        {
+            get
+            {
+                int owner;
+                return GetWindowThreadProcessId(handle, out owner) != 0 && owner == processId;
+            }
+        }
+
+        internal string Description
+        {
+            get
+            {
+                Rect rect;
+                return "PID " + processId + (GetClientRect(handle, out rect)
+                    ? "     " + rect.Right + " × " + rect.Bottom : "");
+            }
+        }
+
+        internal WindowMode Mode { get; set; }
+
+        public static bool UseBackground(WindowMode mode, bool focused)
+        {
+            return mode == WindowMode.Background || (mode == WindowMode.Automatic && !focused);
+        }
+
+        internal bool Background
+        {
+            get { return UseBackground(Mode, GetForegroundWindow() == handle); }
+        }
+
+        internal bool Ready
+        {
+            get
+            {
+                if (Mode == WindowMode.Foreground) return Foreground;
+                if (!Exists || IsIconic(handle))
+                    throw new InvalidOperationException("燕云已关闭或最小化，请恢复窗口再启动。");
+                return true;
+            }
+        }
+
+        internal Rectangle NavigationBounds()
+        {
+            if (Mode == WindowMode.Foreground) return VisibleBounds();
+            Rect rect;
+            Point origin = Point.Empty;
+            if (!Ready || !GetClientRect(handle, out rect) || !ClientToScreen(handle, ref origin))
+                return Rectangle.Empty;
+            return new Rectangle(origin.X, origin.Y, rect.Right, rect.Bottom);
+        }
+
+        internal Rectangle VisibleBounds()
+        {
+            Rect rect;
+            Point origin = Point.Empty;
+            if (GetForegroundWindow() != handle || IsIconic(handle) || !GetClientRect(handle, out rect)
+                || !ClientToScreen(handle, ref origin)) return Rectangle.Empty;
+            return new Rectangle(origin.X, origin.Y, rect.Right, rect.Bottom);
+        }
+
+        public bool Foreground
+        {
+            get
+            {
+                if (!Exists)
+                    throw new InvalidOperationException("游戏窗口已关闭，请重新开始监测。");
+                return GetForegroundWindow() == handle && !IsIconic(handle);
+            }
+        }
+
+        public async Task<bool> ActivateAsync(IntPtr launcher, Func<bool> stopped)
+        {
+            const int SW_RESTORE = 9;
+            // Restoring a minimized game is asynchronous. Never take focus back from another app.
+            for (int attempt = 0; attempt < 10 && !stopped(); attempt++)
+            {
+                if (Foreground) return true;
+                IntPtr current = GetForegroundWindow();
+                if (current != launcher && current != handle && current != IntPtr.Zero) return false;
+                if (IsIconic(handle))
+                {
+                    if (attempt == 0) ShowWindowAsync(handle, SW_RESTORE);
+                }
+                else if (attempt % 3 == 0) SetForegroundWindow(handle);
+                await Task.Delay(100);
+            }
+            return !stopped() && Foreground;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LastInput { public uint Size, Time; }
+        [DllImport("user32.dll")] private static extern bool GetLastInputInfo(ref LastInput input);
+
+        private static uint LastInputTime()
+        {
+            var input = new LastInput { Size = (uint)Marshal.SizeOf(typeof(LastInput)) };
+            if (!GetLastInputInfo(ref input)) throw new InvalidOperationException("无法检查键鼠空闲时间，已停止。");
+            return input.Time;
+        }
+
+        internal void EnableIdleReturn(int seconds)
+        {
+            restoreEnabled = Mode == WindowMode.Foreground;
+            idleMs = seconds * 1000;
+            OwnInput(); // Ignore the click that started this run.
+        }
+
+        // GetLastInputInfo also changes on SendInput. Sample immediately after our own events.
+        private void OwnInput()
+        {
+            activity.OwnInput(LastInputTime());
+        }
+
+        private static bool ButtonOrModifierDown()
+        {
+            return GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0 ||
+                GetAsyncKeyState(4) < 0 || GetAsyncKeyState(5) < 0 || GetAsyncKeyState(6) < 0 ||
+                GetAsyncKeyState(16) < 0 || GetAsyncKeyState(17) < 0 || GetAsyncKeyState(18) < 0;
+        }
+
+        internal int IdleRemaining()
+        {
+            bool focused = Foreground;
+            uint now = unchecked((uint)Environment.TickCount);
+            if (!focused)
+            {
+                activity.Update(false, 0, now, false, idleMs);
+                if (!restoreEnabled) return 0;
+                // Only the opt-in foreground mode may bring the game back. This
+                // guard prevents stealing focus while another app is being used.
+                uint elapsed = unchecked((uint)Environment.TickCount - LastInputTime());
+                if (elapsed < idleMs) return idleMs - (int)elapsed;
+                return ButtonOrModifierDown() ? 250 : 0;
+            }
+            uint stamp = LastInputTime();
+            return activity.Update(true, stamp, unchecked((uint)Environment.TickCount), ButtonOrModifierDown(), idleMs);
+        }
+
+        internal void RestoreAfterIdle()
+        {
+            if (!restoreEnabled || Background || IdleRemaining() > 0 || Foreground) return;
+            if (IsIconic(handle)) ShowWindowAsync(handle, 9);
+            SetForegroundWindow(handle);
+        }
+
+        public Bitmap Capture()
+        {
+            Rect rect;
+            if (!GetClientRect(handle, out rect) || rect.Right < 640 || rect.Bottom < 360 || IsIconic(handle))
+                throw new InvalidOperationException("无法读取游戏画面，请恢复游戏窗口。");
+
+            var frame = new Bitmap(rect.Right, rect.Bottom, PixelFormat.Format32bppRgb);
+            try
+            {
+                using (Graphics g = Graphics.FromImage(frame))
+                {
+                    IntPtr dc = g.GetHdc();
+                    try
+                    {
+                        // PW_CLIENTONLY | PW_RENDERFULLCONTENT. No desktop or file capture.
+                        if (!PrintWindow(handle, dc, 3))
+                            throw new InvalidOperationException("游戏窗口截图失败，已停止。");
+                    }
+                    finally { g.ReleaseHdc(dc); }
+                }
+                return frame;
+            }
+            catch { frame.Dispose(); throw; }
+        }
+
+        // 64-bit Win32 INPUT with a KEYBDINPUT payload.
+        [StructLayout(LayoutKind.Explicit, Size = 40)]
+        private struct Input
+        {
+            [FieldOffset(0)] public uint Type;
+            [FieldOffset(8)] public ushort Key;
+            [FieldOffset(10)] public ushort Scan;
+            [FieldOffset(12)] public uint Flags;
+            [FieldOffset(16)] public int WheelDelta;
+            [FieldOffset(20)] public uint MouseFlags;
+        }
+
+        public void Tap(char key)
+        {
+            if ("QE \x1b".IndexOf(key) < 0 && Cycle.RefreshKeys.IndexOf(key) < 0)
+                throw new ArgumentOutOfRangeException("key");
+            SendKeys(key, false);
+        }
+
+        internal void TapWithSpace(char key)
+        {
+            if (Cycle.RefreshKeys.IndexOf(key) < 0) throw new ArgumentOutOfRangeException("key");
+            SendKeys(key, true);
+        }
+
+        private static Input[] KeySequence(char key, bool withSpace)
+        {
+            var down = new Input { Type = 1, Key = key, Scan = (ushort)MapVirtualKey(key, 0) };
+            var up = down;
+            up.Flags = 2; // KEYEVENTF_KEYUP
+            if (!withSpace) return new[] { down, up };
+            var space = new Input { Type = 1, Key = ' ', Scan = (ushort)MapVirtualKey(' ', 0) };
+            var spaceUp = space;
+            spaceUp.Flags = 2;
+            return new[] { down, space, spaceUp, up };
+        }
+
+        private void SendKeys(char key, bool withSpace)
+        {
+            Input[] sequence = KeySequence(key, withSpace);
+            int size = Marshal.SizeOf(typeof(Input));
+            // Pick one route for the entire sequence, including key-up on a focus change.
+            bool focused = Foreground;
+            if (UseBackground(Mode, focused))
+            {
+                // Post only to the original game window. Never fall back to global input.
+                int sentKeys = 0;
+                try
+                {
+                    foreach (Input input in sequence)
+                    {
+                        bool up = input.Flags == 2;
+                        int bits = 1 | (input.Scan << 16);
+                        Post(up ? 0x101u : 0x100u, input.Key, up ? bits | unchecked((int)0xC0000000) : bits);
+                        sentKeys++;
+                    }
+                }
+                catch
+                {
+                    if (Exists && sentKeys > 0)
+                    {
+                        if (withSpace && sentKeys == 2) Release(sequence[2]);
+                        Release(sequence[sequence.Length - 1]);
+                    }
+                    throw;
+                }
+                return;
+            }
+            if (!focused) throw new InvalidOperationException("游戏已切出，停止按键。");
+            uint sent = SendInput((uint)sequence.Length, sequence, size);
+            if (sent != sequence.Length)
+            {
+                // Release only keys whose down event was accepted.
+                if (withSpace && sent == 2) SendInput(1, new[] { sequence[2] }, size);
+                if (sent > 0) SendInput(1, new[] { sequence[sequence.Length - 1] }, size);
+                throw new InvalidOperationException("Windows 未能发送完整按键，已停止。");
+            }
+            OwnInput();
+        }
+
+        private void Release(Input key)
+        {
+            PostMessage(handle, 0x101, (IntPtr)key.Key, (IntPtr)(unchecked((int)0xC0000001) | (key.Scan << 16)));
+        }
+
+        private void Post(uint message, int key, int data)
+        {
+            if (!Ready || !PostMessage(handle, message, (IntPtr)key, (IntPtr)data))
+                throw new InvalidOperationException("后台消息发送失败，已停键。请检查燕云窗口与权限。");
+        }
+
+        internal bool ClaimDaily(Func<bool> stopped)
+        {
+            if (stopped() || !Ready) return false;
+            using (var frame = Capture())
+                if (!new Reader().IsDailyClaim(frame)) return false;
+            if (stopped() || !Ready) return false;
+            Tap(' ');
+            return true;
+        }
+
+        internal bool CancelAfterMiss(Func<bool> stopped, string item)
+        {
+            if (stopped() || !Ready) return false;
+            // Recheck immediately before Escape so a vanished dialog cannot back out of the market.
+            using (var frame = Capture())
+                if (new Reader(item).SaleRow(frame, true).Overlay != MarketOverlay.PurchaseConfirm)
+                    return false;
+            if (stopped() || !Ready) return false;
+            Tap('\x1b');
+            return true;
+        }
+
+        public bool SelectTimeOrder(Func<bool> stopped, string item = Reader.DefaultItem)
+        {
+            return ChangeOrder(stopped, item, ListingOrder.Price);
+        }
+
+        internal bool ChangeOrder(Func<bool> stopped, string item, ListingOrder from)
+        {
+            Rectangle area = NavigationBounds();
+            if (area.IsEmpty || !Ready || stopped()) return false;
+            using (var frame = Capture())
+            {
+                var reader = new Reader(item);
+                if (frame.Size != area.Size || !reader.IsTarget(frame)) return false;
+                var row = reader.PublicRow(frame, returning: true);
+                if (row.Order != from) return false;
+                if (from == ListingOrder.Time && (String.IsNullOrEmpty(row.Clock) ||
+                    String.CompareOrdinal(row.Clock, "00:02") <= 0)) return false;
+            }
+            return Click(area, 748, 319, stopped);
+        }
+
+        internal bool Click(Rectangle area, int x, int y, Func<bool> stopped, Func<Bitmap, bool> verify = null)
+        {
+            return MouseInput(area, x, y, stopped, verify, 0);
+        }
+
+        internal bool ScrollMarket(Rectangle area, bool up, Func<bool> stopped, Func<Bitmap, bool> verify)
+        {
+            // Move inside the scrollable list. The item itself is located by OCR after scrolling.
+            return MouseInput(area, 1350, 790, stopped, verify, up ? 120 : -120);
+        }
+
+        private bool MouseInput(Rectangle area, int x, int y, Func<bool> stopped, Func<Bitmap, bool> verify, int wheel)
+        {
+            var point = new Point(area.Left + x * area.Width / 2560, area.Top + y * area.Height / 1440);
+            if (Background)
+            {
+                if (stopped() || NavigationBounds() != area) return false;
+                if (verify != null)
+                    using (var frame = Capture())
+                        if (frame.Size != area.Size || !verify(frame)) return false;
+                if (stopped() || NavigationBounds() != area) return false;
+                // Wheel messages use screen coordinates. Button messages use client coordinates.
+                if (wheel != 0) Post(0x20A, wheel << 16, (point.X & 65535) | (point.Y << 16));
+                else
+                {
+                    int at = (point.X - area.Left) | ((point.Y - area.Top) << 16);
+                    Post(0x200, 0, at);
+                    Post(0x201, 1, at);
+                    Post(0x202, 0, at);
+                }
+                return true;
+            }
+            Point previous, current;
+            if (stopped() || !Foreground || VisibleBounds() != area || WindowFromPoint(point) != handle ||
+                !GetCursorPos(out previous) || GetAsyncKeyState(1) < 0 || !SetCursorPos(point.X, point.Y)) return false;
+            OwnInput();
+            try
+            {
+                System.Threading.Thread.Sleep(50);
+                if (verify != null)
+                {
+                    using (var frame = Capture())
+                        if (frame.Size != area.Size || !verify(frame)) return false;
+                }
+                if (stopped() || !Foreground || VisibleBounds() != area || WindowFromPoint(point) != handle ||
+                    !GetCursorPos(out current) || current != point || GetAsyncKeyState(1) < 0) return false;
+                int size = Marshal.SizeOf(typeof(Input));
+                if (wheel != 0)
+                {
+                    if (ButtonOrModifierDown()) return false;
+                    var scroll = new Input { MouseFlags = 0x0800, WheelDelta = wheel };
+                    if (SendInput(1, new[] { scroll }, size) != 1)
+                        throw new InvalidOperationException("未能滚动商品列表，已停止。");
+                    OwnInput();
+                    return true;
+                }
+                var up = new Input { MouseFlags = 4 };
+                uint sent = SendInput(2, new[] { new Input { MouseFlags = 2 }, up }, size);
+                if (sent == 1) SendInput(1, new[] { up }, size);
+                if (sent != 2) throw new InvalidOperationException("点击未完成，已停止。");
+                OwnInput();
+                return true;
+            }
+            finally
+            {
+                if (GetCursorPos(out current) && current == point && GetForegroundWindow() == handle &&
+                    SetCursorPos(previous.X, previous.Y)) OwnInput();
+            }
+        }
+
+        [DllImport("user32.dll", EntryPoint = "PostMessageW", ExactSpelling = true)]
+        private static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr key, IntPtr data);
+        [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
+        [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
+        [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+        [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Rect { public int Left, Top, Right, Bottom; }
+        [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+        [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern bool ShowWindowAsync(IntPtr hwnd, int command);
+        [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
+        [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
+        [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
+        [DllImport("user32.dll")] private static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
+        [DllImport("user32.dll")] private static extern uint MapVirtualKey(uint code, uint type);
+        [DllImport("user32.dll")] private static extern uint SendInput(uint count, Input[] inputs, int size);
+    }
+
+    public sealed class Reader
+    {
+        public const string DefaultItem = "岁华·碧海流辉";
+        public readonly string Item;
+        private readonly OcrEngine engine = OcrEngine.TryCreateFromLanguage(new Language("zh-Hans-CN"));
+
+        public Reader(string item = DefaultItem)
+        {
+            if (String.IsNullOrWhiteSpace(item)) throw new ArgumentException("请选择或输入商品全名。");
+            Item = ResolveItem(item);
+        }
+
+        public static string ResolveItem(string item)
+        {
+            string name = NormalizeName(item);
+            return name == "八音" ? "八音窍" : name;
+        }
+
+        private static string NormalizeName(string name)
+        {
+            return Regex.Replace(name.Normalize(NormalizationForm.FormKC), @"\s+", "")
+                .Replace('.', '·').Replace('。', '·').Replace('•', '·');
+        }
+
+        public bool IsTarget(Bitmap frame)
+        {
+            // Keep the entire title width even for short names, so a prefix cannot match.
+            string title = Region(frame, 1940, 210, 390, 90, 1);
+            if (NormalizeName(title) == Item) return true;
+            title = Region(frame, 1910, 220, 415, 91, 2).TrimStart('丨', '|');
+            return NormalizeName(title) == Item;
+        }
+
+        private OcrResult Recognize(Bitmap image)
+        {
+            if (engine == null) throw new InvalidOperationException("未找到 Windows 简体中文 OCR。");
+            int width = image.Width, height = image.Height;
+            var bits = image.LockBits(new Rectangle(0, 0, width, height),
+                ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            byte[] pixels;
+            try
+            {
+                pixels = new byte[bits.Stride * height];
+                Marshal.Copy(bits.Scan0, pixels, 0, pixels.Length);
+            }
+            finally { image.UnlockBits(bits); }
+
+            using (var writer = new DataWriter())
+            {
+                writer.WriteBytes(pixels);
+                using (var buffer = SoftwareBitmap.CreateCopyFromBuffer(writer.DetachBuffer(),
+                    BitmapPixelFormat.Bgra8, width, height, BitmapAlphaMode.Ignore))
+                {
+                    var job = engine.RecognizeAsync(buffer);
+                    var done = new TaskCompletionSource<bool>();
+                    job.Completed = delegate { done.TrySetResult(true); };
+                    if (!done.Task.Wait(3000)) { job.Cancel(); throw new TimeoutException("文字识别超时。"); }
+                    return job.GetResults();
+                }
+            }
+        }
+
+        private string Text(Bitmap image)
+        {
+            return Regex.Replace(Recognize(image).Text.Normalize(NormalizationForm.FormKC), @"\s+", "");
+        }
+
+        // Coordinates from the 2560 x 1440 PC layout, scaled to the client area.
+        internal string Region(Bitmap image, int x, int y, int w, int h, int zoom)
+        {
+            using (var crop = new Bitmap(w * zoom, h * zoom, PixelFormat.Format32bppRgb))
+            {
+                using (var g = Graphics.FromImage(crop))
+                    g.DrawImage(image, new Rectangle(0, 0, crop.Width, crop.Height),
+                        x * image.Width / 2560, y * image.Height / 1440,
+                        w * image.Width / 2560, h * image.Height / 1440, GraphicsUnit.Pixel);
+                return Text(crop);
+            }
+        }
+
+        // Keep the entire grid in the OCR image. Small crops lose strokes in 八音窍.
+        internal Point FindMarketLabel(Bitmap frame, out Point favorites)
+        {
+            favorites = Point.Empty;
+            const int left = 365, top = 300;
+            using (var grid = new Bitmap(2030, 960, PixelFormat.Format32bppRgb))
+            {
+                using (var g = Graphics.FromImage(grid))
+                    g.DrawImage(frame, new Rectangle(0, 0, grid.Width, grid.Height),
+                        left * frame.Width / 2560, top * frame.Height / 1440,
+                        grid.Width * frame.Width / 2560, grid.Height * frame.Height / 1440, GraphicsUnit.Pixel);
+                var result = Recognize(grid);
+                // Windows OCR returns word boxes on the deskewed image. Rotate back about its centre.
+                double angle = (result.TextAngle ?? 0) * Math.PI / 180;
+                double cos = Math.Cos(angle), sin = Math.Sin(angle);
+                foreach (var line in result.Lines)
+                {
+                    string name = NormalizeName(line.Text);
+                    if (line.Words.Count == 0) continue;
+                    var first = line.Words[0].BoundingRect;
+                    var last = line.Words[line.Words.Count - 1].BoundingRect;
+                    double dx = (first.X + last.Right - grid.Width) / 2;
+                    double dy = (first.Y + last.Bottom - grid.Height) / 2;
+                    int x = left + grid.Width / 2 + (int)Math.Round(dx * cos - dy * sin);
+                    int y = top + grid.Height / 2 + (int)Math.Round(dx * sin + dy * cos);
+                    int start = x - (int)((last.Right - first.X) / 2);
+                    if (y < top + 24 || y > top + grid.Height - 32 || x < left || x >= left + grid.Width) continue;
+                    if (name.StartsWith("我的关注") && start < left + 80)
+                        favorites = new Point(start + 176, y);
+                    if (first.Height > 48 || last.Height > 48) continue;
+                    // Background effects can obscure one stroke. Re-read a plausible line in isolation,
+                    // but still require the complete name before returning a click position.
+                    if (name != Item && Item.Length >= 4 && name.Length == Item.Length &&
+                        name.EndsWith(Item.Substring(Item.Length - 3), StringComparison.Ordinal))
+                        name = NormalizeName(Region(frame, start - 20, y - 35, 380, 70, 1));
+                    if (name == Item)
+                        return new Point(x, y);
+                }
+                return Point.Empty;
+            }
+        }
+
+        private static string ParseClock(string text)
+        {
+            // Windows OCR sometimes turns the small colon into a dot or drops it.
+            Match m = Regex.Match(text, @"(?<!\d)([0-2][0-9])[:.,]?([0-5][0-9])(?!\d)");
+            return m.Success ? m.Groups[1].Value + ":" + m.Groups[2].Value : "";
+        }
+
+        // A zero has strokes on both sides and a hollow centre. A slanted 1
+        // only has one stroke. Check the three zero positions before trusting OCR.
+        private static bool ZeroAt(Bitmap digits, int centre)
+        {
+            int hollowRows = 0;
+            for (int y = 22; y <= 29; y++)
+            {
+                int left = 0, right = 0;
+                for (int x = centre - 8; x <= centre + 8; x++)
+                {
+                    if (digits.GetPixel(x, y).R == 0) continue;
+                    if (x <= centre - 3) left++;
+                    if (x >= centre + 3) right++;
+                }
+                if (left > 0 && right > 0 && digits.GetPixel(centre, y).R == 0) hollowRows++;
+            }
+            return hollowRows >= 6;
+        }
+
+        // Row centres are at 428, 561 and 694 in the reference client.
+        private const int RowPitch = 133;
+
+        private string Clock(Bitmap frame, int row = 0)
+        {
+            string value = ReadClock(frame, row);
+            if (row == 0 && value.Length == 0)
+            {
+                // Gold effects can overwhelm the bright first-row mask. Reuse the lower rows'
+                // neutral-grey pass for display only, never to bypass the trigger digit checks.
+                string retry = ReadClock(frame, row, true);
+                if (retry != "00:00" && retry != "00:01" && retry != "00:02") value = retry;
+            }
+            if (value.StartsWith("07:") && HasOneStem(frame, row, 0))
+                return "01" + value.Substring(2);
+            // Invalid 7x seconds can be a second slanted 1 (e.g. 07:76 for 01:16).
+            // Only recover non-trigger times when both stems are present.
+            if (value.Length == 0 && row == 0 && HasOneStem(frame, row, 0) && HasOneStem(frame, row, 25))
+            {
+                string retry = Region(frame, 692, 402, 90, 48, 2);
+                if (Regex.IsMatch(retry, "^0[17][:.,]7[0-9]$")) return "01:1" + retry[4];
+            }
+            return value;
+        }
+
+        private static bool HasOneStem(Bitmap frame, int row, int offset)
+        {
+            // On the 1440p listing the slanted 1 is often read as 7. Only
+            // correct a narrow top and a straight stem, never a trigger digit.
+            int stemRows = 0, topWidth = 0;
+            for (int y = 16; y <= 34; y++)
+            {
+                int width = 0;
+                for (int x = 30; x <= 44; x++)
+                {
+                    Color p = frame.GetPixel((692 + x + offset) * frame.Width / 2560,
+                        (402 + row * RowPitch + y) * frame.Height / 1440);
+                    // The opaque strokes can be brighter than the translucent grey glyphs.
+                    if (p.R < 165 || p.R > 215 || Math.Abs(p.R - p.B) > 4 || Math.Abs(p.G - p.B) > 4) continue;
+                    width++;
+                    if (y >= 21 && x >= 34 && x <= 39) { stemRows++; break; }
+                }
+                if (y <= 20) topWidth = Math.Max(topWidth, width);
+            }
+            return topWidth >= 2 && topWidth <= 7 && stemRows >= 13;
+        }
+
+        private string ReadClock(Bitmap frame, int row, bool neutralOnly = false)
+        {
+            int offset = row * RowPitch;
+            bool firstPass = row == 0 && !neutralOnly;
+            string raw = firstPass ? ParseClock(Region(frame, 680, 398, 104, 60, 1)) : "";
+            if (raw.Length > 0 && !raw.StartsWith("00:0")) return raw;
+
+            // Keep only the pale digits. Animated gold effects overlap the right edge.
+            using (var digits = new Bitmap(100, 48, PixelFormat.Format32bppRgb))
+            {
+                using (var g = Graphics.FromImage(digits))
+                    g.DrawImage(frame, new Rectangle(0, 0, 100, 48), 692 * frame.Width / 2560,
+                        (402 + offset) * frame.Height / 1440, 100 * frame.Width / 2560, 48 * frame.Height / 1440,
+                        GraphicsUnit.Pixel);
+                int widestTop = 0, widestBase = 0, thinRows = 0, neutral = 0;
+                for (int y = 0; y < digits.Height; y++)
+                {
+                    int width = 0;
+                    for (int x = 0; x < digits.Width; x++)
+                    {
+                        Color p = digits.GetPixel(x, y);
+                        // The game draws solid strokes in neutral grey, even on top of the moving gold effect.
+                        bool core = Math.Abs(p.R - 178) <= 4 && Math.Abs(p.R - p.B) <= 2 &&
+                            Math.Abs(p.G - p.B) <= 2;
+                        if (core) neutral++;
+                        bool lit = x < 87 && (firstPass
+                            ? p.R > 145 && p.G > 145 && p.B > 145 && Math.Abs(p.R - p.B) < 20
+                            : core);
+                        digits.SetPixel(x, y, lit ? Color.White : Color.Black);
+                        if (lit && x >= 69) width++;
+                    }
+                    if (y >= 15 && y <= 20) widestTop = Math.Max(widestTop, width);
+                    if (y >= 32 && y <= 36) widestBase = Math.Max(widestBase, width);
+                    if (y >= 22 && y <= 31 && width >= 1 && width <= 4) thinRows++;
+                }
+                if (!firstPass)
+                {
+                    if (neutral >= 80)
+                    {
+                        string value = ParseClock(Text(digits));
+                        if (neutralOnly)
+                        {
+                            // A single scale can confuse the last digit with a moving highlight.
+                            string doubled;
+                            using (var enlarged = new Bitmap(digits, 200, 96))
+                                doubled = ParseClock(Text(enlarged));
+                            if (value.Length > 0 && value == doubled) return value;
+                            using (var enlarged = new Bitmap(digits, 300, 144))
+                            {
+                                string third = ParseClock(Text(enlarged));
+                                return third == value || third == doubled ? third : "";
+                            }
+                        }
+                        if (value.Length > 0) return value;
+                        using (var twice = new Bitmap(digits, 200, 96))
+                            value = ParseClock(Text(twice));
+                        if (value.Length > 0) return value;
+                        using (var triple = new Bitmap(digits, 300, 144))
+                            value = ParseClock(Text(triple));
+                        if (value.Length > 0) return value;
+                        // A second luminance range can separate the slanted 1 from a gold highlight.
+                        using (var g = Graphics.FromImage(digits))
+                            g.DrawImage(frame, new Rectangle(0, 0, 100, 48), 692 * frame.Width / 2560,
+                                (402 + offset) * frame.Height / 1440, 100 * frame.Width / 2560,
+                                48 * frame.Height / 1440, GraphicsUnit.Pixel);
+                        for (int y = 0; y < digits.Height; y++)
+                            for (int x = 0; x < digits.Width; x++)
+                            {
+                                Color p = digits.GetPixel(x, y);
+                                bool lit = x < 87 && y >= 13 && y <= 38 && Math.Abs(p.R - 178) <= 9 &&
+                                    Math.Abs(p.R - p.B) <= 2 && Math.Abs(p.G - p.B) <= 2;
+                                digits.SetPixel(x, y, lit ? Color.White : Color.Black);
+                            }
+                        value = ParseClock(Text(digits));
+                        if (value.Length > 0) return value;
+                        using (var twice = new Bitmap(digits, 200, 96))
+                            return ParseClock(Text(twice));
+                    }
+                    if (neutralOnly) return "";
+                    string scaled = ParseClock(Region(frame, 680, 398 + offset, 104, 60, 2));
+                    return scaled.Length > 0 ? scaled : ParseClock(Region(frame, 680, 398 + offset, 104, 60, 1));
+                }
+                string clean = ParseClock(Text(digits));
+                using (var large = new Bitmap(digits, 300, 144))
+                {
+                    string zoom = ParseClock(Text(large));
+                    bool one = raw == "00:01" || clean == "00:01" || zoom == "00:01";
+                    bool two = raw == "00:02" || clean == "00:02" || zoom == "00:02";
+                    bool zero = raw == "00:00" || clean == "00:00" || zoom == "00:00";
+                    if (one || two || zero)
+                    {
+                        if (!ZeroAt(digits, 17) || !ZeroAt(digits, 34) || !ZeroAt(digits, 60)) return "";
+                        if (zero && (ZeroAt(digits, 76) || ZeroAt(digits, 77))) return "00:00";
+                        // The 2 has a long flat base. The 1 has a thin stem and no top bar like a 7.
+                        if (two && widestBase >= 9) return "00:02";
+                        if (one && widestTop > 0 && widestTop < 10 && widestBase <= 5 && thinRows >= 8)
+                            return "00:01";
+                        return "";
+                    }
+                    if (raw.Length > 0) return raw;
+                    if (clean.Length > 0) return clean;
+                    if (zoom.Length > 0) return zoom;
+                    // The tighter crop can recover ordinary times obscured by gold effects.
+                    // Never let this fallback bypass the trigger digit checks above.
+                    string fallback = ParseClock(Region(frame, 692, 402, 90, 48, 2));
+                    return fallback == "00:00" || fallback == "00:01" || fallback == "00:02" ? "" : fallback;
+                }
+            }
+        }
+
+        public static decimal? ParsePrice(string text)
+        {
+            var match = Regex.Match(text, @"^([0-9]{1,5}[.,][0-9])(万|亿)$");
+            if (!match.Success) return null;
+            decimal price = Decimal.Parse(match.Groups[1].Value.Replace(',', '.'), CultureInfo.InvariantCulture);
+            if (price <= 0) return null;
+            return match.Groups[2].Value == "亿" ? price * 10000 : price;
+        }
+
+        private decimal? CheckPrice(Bitmap frame, int offset = 0)
+        {
+            // Keep the currency icon out of the unscaled read. Its edge can turn a 1 into a 7.
+            return ParsePrice(Region(frame, 220, 345 + offset, 200, 68, 1));
+        }
+
+        private decimal? RowPrice(Bitmap frame, int row)
+        {
+            int offset = row * RowPitch;
+            decimal? price = ParsePrice(Region(frame, 225, 346 + offset, 190, 64, 3));
+            return price.HasValue && price == CheckPrice(frame, offset) ? price : null;
+        }
+
+        public Reading PublicRow(Bitmap frame, bool returning = false)
+        {
+            // A result can still cover the tabs when the next frame arrives.
+            if (returning)
+            {
+                var layer = ReadOverlay(frame);
+                if (!String.IsNullOrEmpty(layer.Result)) return SaleRow(frame, layer, true);
+                if (layer.Overlay != MarketOverlay.None) return layer;
+            }
+            else if (IsDailyClaim(frame)) return new Reading { Overlay = MarketOverlay.DailyClaim };
+            string caption = Region(frame, 150, 280, 430, 65, 2);
+            if (caption.Contains("优先选取最低价") || caption.Contains("选取最低价库存"))
+                return SaleRow(frame);
+            decimal? price = RowPrice(frame, 0);
+            string clock = Clock(frame);
+            ListingOrder order = ListingOrder.Unknown;
+            if (caption.Contains("公示结束") || (caption.Contains("公示") && caption.Contains("可以进行购买")))
+            {
+                string sort = Region(frame, 600, 295, 129, 44, 1);
+                if (sort != "时间排序" && sort != "价格排序")
+                    sort = Region(frame, 591, 280, 139, 73, 1);
+                if (sort != "时间排序" && sort != "价格排序")
+                    sort = Region(frame, 590, 295, 139, 44, 2);
+                if (sort == "时间排序") order = ListingOrder.Time;
+                if (sort == "价格排序") order = ListingOrder.Price;
+            }
+            if (clock.Length == 0 && !price.HasValue && order == ListingOrder.Unknown) return new Reading();
+            var reading = new Reading { Page = MarketPage.Public, Order = order, Clock = clock, Price = price };
+            if (clock.Length > 0 && order != ListingOrder.Price)
+            {
+                reading.PublicClocks = new[] { clock, Clock(frame, 1), Clock(frame, 2) };
+                if (clock == "00:01" || clock == "00:00")
+                    reading.PublicPrices = new[] { price, RowPrice(frame, 1), RowPrice(frame, 2) };
+            }
+            return reading;
+        }
+
+        private int? StockCount(Bitmap frame, int row)
+        {
+            int offset = row * RowPitch;
+            // A single italic 1 is often ignored or read as 7 by Windows OCR.
+            // Check its narrow stem, short cap, and the empty preceding digit.
+            int narrow = 0, cap = 0, prior = 0;
+            for (int y = 367; y <= 391; y++)
+            {
+                int width = 0;
+                for (int x = 703; x <= 741; x++)
+                {
+                    var p = frame.GetPixel(x * frame.Width / 2560, (y + offset) * frame.Height / 1440);
+                    if (Math.Abs(p.R - 204) > 5 || Math.Abs(p.R - p.G) > 3 || Math.Abs(p.R - p.B) > 3) continue;
+                    if (x < 726) prior++;
+                    else width++;
+                }
+                if (y <= 373) cap = Math.Max(cap, width);
+                else if (width >= 1 && width <= 4) narrow++;
+            }
+            if (prior < 5 && cap >= 3 && cap <= 9 && narrow >= 14) return 1;
+            var count = Regex.Match(Region(frame, 658, 350 + offset, 136, 55, 2), @"^([1-9]\d{0,4})个$");
+            if (!count.Success || count.Value != Region(frame, 650, 348 + offset, 146, 59, 3)) return null;
+            return Int32.Parse(count.Groups[1].Value);
+        }
+
+        // Extra rows are sampled separately from the critical Q / sale scans.
+        public void FillListings(Bitmap frame, Reading row)
+        {
+            if (row.Page != MarketPage.Public || row.Order == ListingOrder.Unknown) return;
+            var prices = new decimal?[5];
+            var clocks = new string[5];
+            var stock = new int?[5];
+            for (int i = 0; i < 5; i++)
+            {
+                prices[i] = i == 0 ? row.Price : RowPrice(frame, i);
+                if ((i > 0 || row.Order == ListingOrder.Price) && !prices[i].HasValue)
+                {
+                    int offset = RowPitch * i;
+                    decimal? retry = ParsePrice(Region(frame, 230, 350 + offset, 153, 53, 1));
+                    if (retry.HasValue && retry == ParsePrice(Region(frame, 225, 346 + offset, 190, 64, 2)))
+                        prices[i] = retry;
+                }
+                clocks[i] = i == 0 ? row.Clock :
+                    row.PublicClocks != null && i < row.PublicClocks.Length ? row.PublicClocks[i] : Clock(frame, i);
+                if (!prices[i].HasValue && String.IsNullOrEmpty(clocks[i])) continue;
+                stock[i] = StockCount(frame, i);
+            }
+            row.PublicClocks = clocks;
+            row.PublicPrices = prices;
+            row.Stock = stock;
+            row.SampleTime = DateTime.Now.ToString("HH:mm:ss");
+        }
+
+        public Reading SaleRow(Bitmap frame, bool readOutcome = false)
+        {
+            return SaleRow(frame, readOutcome ? ReadOverlay(frame) : new Reading(), readOutcome);
+        }
+
+        private Reading SaleRow(Bitmap frame, Reading reading, bool readOutcome)
+        {
+            if (reading.Overlay == MarketOverlay.Reward || reading.Overlay == MarketOverlay.PurchaseConfirm ||
+                reading.Overlay == MarketOverlay.DailyClaim)
+                return reading;
+            if (reading.Overlay == MarketOverlay.Waiting && String.IsNullOrEmpty(reading.Result))
+                return reading;
+
+            string caption = Region(frame, 150, 280, 430, 65, 2);
+            if (!caption.Contains("优先选取最低价") && !caption.Contains("选取最低价库存"))
+                return new Reading { Overlay = reading.Overlay, UnconfirmedResult = reading.Result,
+                    Diagnostic = "未读到在售页标题" };
+            decimal? price = ParsePrice(Region(frame, 225, 346, 190, 64, 3));
+            decimal? check = CheckPrice(frame);
+            if (readOutcome)
+            {
+                string notice = Region(frame, 890, 215, 780, 125, 1);
+                reading.TooFast = notice.Contains("手速有点快") || notice.Contains("操作过快") ||
+                    (notice.Contains("手速") && notice.Contains("稍候再试"));
+            }
+            reading.Page = MarketPage.OnSale;
+            reading.Price = price == check ? price : null;
+            if (readOutcome && !price.HasValue && !check.HasValue)
+                reading.EmptySale = Region(frame, 330, 740, 270, 110, 2).Contains("暂无售价");
+            if (price != check)
+            {
+                reading.PriceConflict = true;
+                reading.Diagnostic = "两次读价不一致";
+            }
+            return reading;
+        }
+
+        internal bool IsDailyClaim(Bitmap frame, string footer = null, string center = null)
+        {
+            if (footer == null) footer = Region(frame, 850, 1010, 860, 430, 1);
+            if (footer.IndexOf("Space", StringComparison.OrdinalIgnoreCase) < 0 && !footer.Contains("空格"))
+                return false;
+            if (center == null) center = Region(frame, 640, 100, 1280, 1100, 1);
+            // The PC monthly screen can have just a Space keycap below the reward.
+            // Check the title separately; the small remaining-days line is often illegible.
+            string title = Region(frame, 1040, 180, 480, 310, 1);
+            string text = center + "|" + footer + "|" + title;
+            if (Regex.IsMatch(text, "购买|续费|支付|消耗|兑换|确认|取消|抢购|失之交臂|等待中|重复提交") ||
+                IsCompeting(text)) return false;
+            if (title.Contains("月度礼金")) return true;
+            if (center.Contains("月度礼金") && (title.Contains("月度礼") ||
+                Regex.IsMatch(center, "剩余[0-9]+[日天]"))) return true;
+            return footer.Contains("领取") && Regex.IsMatch(text, "月度礼金|月卡|每日登录奖励|每日签到奖励|每日奖励");
+        }
+
+        private static bool IsCompeting(string text)
+        {
+            return text.Contains("还有其他少侠也在") || text.Contains("少侠也在出手");
+        }
+
+        private Reading ReadOverlay(Bitmap frame)
+        {
+            // A fullscreen reward hides the sale caption. Require two independent
+            // regions in this frame, not a stray 获得 in an item description.
+            string footer = Region(frame, 850, 1010, 860, 430, 1);
+            string center = Region(frame, 640, 100, 1280, 1100, 1);
+            if (IsDailyClaim(frame, footer, center))
+                return new Reading { Overlay = MarketOverlay.DailyClaim };
+            if ((footer.Contains("继续") || footer.IndexOf("Space", StringComparison.OrdinalIgnoreCase) >= 0)
+                && RewardTitle(frame))
+                return new Reading { Overlay = MarketOverlay.Reward };
+
+            // Isolate short notices from the character and other labels in the full crop.
+            if (ResultIn(center).Length == 0)
+            {
+                string notice = Region(frame, 940, 420, 680, 460, 2);
+                center += "|" + notice;
+            }
+            if (frame.Width < 2560 && ResultIn(center).Length == 0)
+            {
+                // Upscaling can merge strokes. Retry only the same central area at native resolution.
+                using (var native = frame.Clone(new Rectangle(frame.Width / 4, frame.Height * 100 / 1440,
+                    frame.Width / 2, frame.Height * 1100 / 1440), PixelFormat.Format32bppRgb))
+                    center += "|" + Text(native);
+            }
+            if (IsPurchaseConfirmation(center))
+            {
+                Match price = Regex.Match(center, @"是否使用[^|\d]{0,10}([0-9]{1,5}[.,][0-9][万亿])购买");
+                return new Reading { Overlay = MarketOverlay.PurchaseConfirm,
+                    Price = price.Success ? ParsePrice(price.Groups[1].Value) : null };
+            }
+            bool waiting = IsCompeting(center) || center.Contains("等待中") || center.Contains("抢购中") ||
+                center.Contains("正在抢购") || center.Contains("等待抢购结果") ||
+                center.Contains("正在为您抢购") || center.Contains("请耐心等待");
+            bool duplicate = center.Contains("重复提交") || center.Contains("重复抢购");
+            // The spinner's caption sits below the character, near y=860. Read it separately
+            // when the full-frame OCR misses it, including during post-result recovery.
+            if (!waiting && !duplicate && ResultIn(center).Length == 0)
+                waiting = IsCompeting(Region(frame, 950, 805, 660, 110, 2));
+            return new Reading { Result = ResultIn(center),
+                Overlay = waiting ? MarketOverlay.Waiting :
+                    duplicate ? MarketOverlay.Duplicate : MarketOverlay.None };
+        }
+
+        private bool IsPurchaseConfirmation(string text)
+        {
+            // The confirmation hides the listing. Require the item, purchase question and both controls.
+            string name = Regex.Escape(Item).Replace("·", "[·.。]?");
+            return Regex.IsMatch(text, @"是否使用[^|]{1,24}购买" + name + @"(?![\p{L}\d·])") &&
+                text.IndexOf("Esc", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                text.IndexOf("Space", StringComparison.OrdinalIgnoreCase) >= 0 && text.Contains("确认");
+        }
+
+        private bool RewardTitle(Bitmap frame)
+        {
+            string title = Region(frame, 1100, 100, 360, 260, 2);
+            if (title == "获得" || title == "获彳导") return true;
+            // Suppress the gold glow using the blue channel. Windows OCR can
+            // read the stylized first character as 茯 even after thresholding.
+            using (var crop = new Bitmap(180, 130, PixelFormat.Format32bppRgb))
+            using (var attr = new ImageAttributes())
+            {
+                attr.SetColorMatrix(new ColorMatrix { Matrix00 = 0, Matrix11 = 0, Matrix20 = 1, Matrix21 = 1 });
+                attr.SetThreshold(0.72f);
+                using (var g = Graphics.FromImage(crop))
+                    g.DrawImage(frame, new Rectangle(0, 0, 180, 130),
+                        1100 * frame.Width / 2560, 100 * frame.Height / 1440,
+                        360 * frame.Width / 2560, 260 * frame.Height / 1440, GraphicsUnit.Pixel, attr);
+                title = Text(crop);
+                return title == "获得" || title == "茯得";
+            }
+        }
+
+        private static string ResultIn(string text)
+        {
+            if (text.Contains("抢购成功")) return "抢购成功";
+            if (text.Contains("失之交臂")) return "失之交臂";
+            return "";
+        }
+    }
+
+    public enum MarketPage { Unknown, OnSale, Public }
+    public enum ListingOrder { Unknown, Price, Time }
+    public enum MarketOverlay { None, Waiting, Reward, Duplicate, PurchaseConfirm, DailyClaim }
+
+    public sealed class Reading
+    {
+        public MarketPage Page;
+        public ListingOrder Order;
+        public MarketOverlay Overlay;
+        public string Clock;
+        public decimal? Price;
+        public string Result;
+        public string UnconfirmedResult;
+        internal string Diagnostic;
+        public bool EmptySale;
+        public bool PriceConflict;
+        public string[] PublicClocks;
+        public decimal?[] PublicPrices;
+        public int?[] Stock;
+        public bool TooFast;
+        public string SampleTime;
+    }
+}

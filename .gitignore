@@ -1,0 +1,9 @@
+# Only the release sources and documentation belong in this repository.
+/*
+!/.gitignore
+!/README.md
+!/yanyun-build-9700/
+/yanyun-build-9700/*
+!/yanyun-build-9700/*.cs
+!/yanyun-build-9700/Build.cmd
+!/yanyun-build-9700/YanYun.ico
