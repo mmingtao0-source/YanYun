@@ -21,7 +21,7 @@ namespace YanYun
                 TopMost = true;
                 ClientSize = new Size(25, 80);
                 Cursor = Cursors.SizeAll;
-                BackColor = Color.FromArgb(34, 71, 136);
+                BackColor = Color.FromArgb(56, 61, 69);
             }
 
             protected override bool ShowWithoutActivation { get { return true; } }
@@ -39,7 +39,7 @@ namespace YanYun
             protected override void OnPaint(PaintEventArgs e)
             {
                 for (int i = 0; i < 6; i++)
-                    e.Graphics.FillEllipse(Brushes.LightBlue, 8 + (i % 2) * 6, 31 + (i / 2) * 7, 3, 3);
+                    e.Graphics.FillEllipse(Brushes.WhiteSmoke, 8 + (i % 2) * 6, 31 + (i / 2) * 7, 3, 3);
             }
 
             protected override void WndProc(ref Message m)
@@ -99,16 +99,17 @@ namespace YanYun
             TopMost = true;
             Opacity = 0.94;
             ClientSize = new Size(460, 80);
-            BackColor = Color.FromArgb(17, 38, 82);
+            BackColor = Color.FromArgb(26, 29, 35);
             indicator = new Panel { Bounds = new Rectangle(0, 0, 4, Height) };
             Controls.Add(indicator);
-            var muted = Color.FromArgb(203, 226, 255);
+            var muted = Color.FromArgb(225, 230, 237);
             status = Caption(17, 7, 248, 18, Color.White);
+            status.Font = new Font(status.Font, FontStyle.Bold);
             row = Caption(17, 41, 248, 16, muted);
-            elapsed = Caption(281, 7, 172, 18, Color.FromArgb(166, 216, 255));
+            elapsed = Caption(281, 7, 172, 18, Color.FromArgb(218, 236, 255));
             result = Caption(281, 41, 172, 16, muted);
             Controls.Add(new Panel { Bounds = new Rectangle(267, 14, 1, 52),
-                BackColor = Color.FromArgb(65, 94, 149) });
+                BackColor = Color.FromArgb(86, 91, 99) });
         }
 
         private void Place(Point point)
@@ -139,7 +140,7 @@ namespace YanYun
         private Label Caption(int x, int y, int width, int size, Color color)
         {
             var label = new Label { Bounds = new Rectangle(x, y, width, 31),
-                TextAlign = ContentAlignment.MiddleLeft, ForeColor = color,
+                TextAlign = ContentAlignment.MiddleLeft, ForeColor = color, AutoEllipsis = true,
                 Font = new Font("Microsoft YaHei UI", size, FontStyle.Regular, GraphicsUnit.Pixel) };
             Controls.Add(label);
             return label;
@@ -168,7 +169,7 @@ namespace YanYun
                 return;
             }
             if (!dragging) Place(custom ?? new Point(game.Right - Width - margin, game.Top + margin));
-            indicator.BackColor = running ? Color.FromArgb(100, 185, 255) : Color.Gray;
+            indicator.BackColor = running ? Color.FromArgb(251, 222, 165) : Color.Gray;
             status.Text = state;
             string first = cycle == null ? null : cycle.FirstRow;
             bool triggerRow = cycle != null && (cycle.Buying || cycle.Finished);

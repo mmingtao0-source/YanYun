@@ -759,7 +759,7 @@ public static class Tests
             g.DrawString("公示结束后可以进行购买", font, Brushes.White, 161, 287);
             Check(nav.Identify(frame) == EntryStep.Ready, "confirmed target public page needs no input");
             Check(instrument.Identify(frame) != EntryStep.Ready, "wrong item cannot start a custom run");
-            foreach (int top in new[] { 80, 0 })
+            foreach (int top in new[] { 80, 0, 160 })
             using (var tall = new Bitmap(2560, 1600))
             {
                 using (var client = Graphics.FromImage(tall)) client.DrawImageUnscaled(frame, 0, top);
@@ -933,8 +933,70 @@ public static class Tests
         }
     }
 
+    private static void CheckLocalFeatures()
+    {
+        Check(Reader.RecoverEveningHour("1&25", "7&25", "78:25") == "18:25", "confirm 18 across scales");
+        Check(Reader.RecoverEveningHour("1&25", "78:24") == "" &&
+            Reader.RecoverEveningHour("1&25", "7&25") == "" &&
+            Reader.RecoverEveningHour("00:01", "00:01") == "", "reject inconsistent clock correction");
+        var now = DateTime.UtcNow;
+        var s = new LocalSettings { Item = "岁华·碧海流辉", Key = "T", Interval = 680,
+            Idle = 3, Space = 8, Amount = 10000M, Mode = 2, Compare = 1, Delay = 50, Adaptive = true };
+        Check(s.CheckDue(now), "first automatic update check");
+        s.LastCheckUtc = now.Ticks;
+        Check(!s.CheckDue(now.AddHours(12).AddTicks(-1)) && s.CheckDue(now.AddHours(12)),
+            "one automatic check every 12 hours");
+        string file = System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid() + ".json");
+        try
+        {
+            s.Save(file);
+            s.Amount = 9500.5M;
+            s.Save(file);
+            var saved = LocalSettings.Load(file);
+            Check(saved.Item == s.Item && saved.Amount == s.Amount && saved.Mode == 2 &&
+                saved.Adaptive && !saved.CheckDue(now.AddHours(6)), "preferences survive restart");
+            s.Space = 0;
+            s.Save(file);
+            bool rejected = false;
+            try { LocalSettings.Load(file); } catch (System.IO.InvalidDataException) { rejected = true; }
+            Check(rejected, "reject invalid settings");
+        }
+        finally { System.IO.File.Delete(file); }
+
+        var keys = new List<char>();
+        var cycle = new Cycle(keys.Add, false, 8, 10000M, true, minimum: 9000M);
+        Check(cycle.GoodPrice(9500M) && !cycle.GoodPrice(9500.1M) && !cycle.GoodPrice(null),
+            "highlight inclusive 5 percent discount");
+        Check(cycle.GoodPrice(8999M) && !cycle.Eligible(8999M) && cycle.Eligible(9999M),
+            "highlight never changes buying limits");
+        var sample = PublicThree("00:10", "00:11", "00:11");
+        Check(cycle.PreviewCount(sample) == 3 && keys.Count == 0, "preview does not buy");
+        sample.PublicClocks[2] = "00:12";
+        Check(cycle.PreviewCount(sample) == 2, "preview uses first row as reference");
+        sample.PublicPrices[1] = null;
+        Check(cycle.PreviewCount(sample) == 1, "preview never skips a row");
+        cycle.Observe(sample, 100);
+        Check(cycle.Timing.StartsWith("预计 ") && !cycle.Buying, "estimate before minute boundary");
+
+        int reads = 0, resumed = 0;
+        MonitorLoop loop = null;
+        loop = new MonitorLoop(cycle, () => true, buying => {
+            reads++;
+            if (reads == 1) loop.TogglePause();
+            if (reads == 3) loop.Stop();
+            return Row("00:01", 9400M);
+        });
+        var watch = Stopwatch.StartNew();
+        loop.Run((status, clock, info) => {
+            if (watch.ElapsedMilliseconds > 4000) throw new Exception("pause test timed out");
+            if (status == "已手动暂停") { resumed++; loop.TogglePause(); }
+        });
+        Check(reads == 3 && resumed == 1 && keys.Count == 0, "resume discards pre-pause confirmation");
+    }
+
     public static void Run()
     {
+        CheckLocalFeatures();
         CheckUpdates();
         Check(!GameWindow.UseBackground(WindowMode.Automatic, true), "auto uses foreground for the focused game");
         Check(GameWindow.UseBackground(WindowMode.Automatic, false), "auto switches to background on focus loss");

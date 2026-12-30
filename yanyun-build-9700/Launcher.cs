@@ -1,5 +1,7 @@
 using System;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
 using System.Diagnostics;
 using System.IO;
 using System.Security.Principal;
@@ -17,14 +19,15 @@ namespace YanYun
 {
     public sealed class Launcher : Form
     {
-        private readonly Color ink = Color.FromArgb(234, 241, 255);
-        private readonly Color muted = Color.FromArgb(161, 181, 214);
-        private readonly Color ice = Color.FromArgb(177, 212, 255);
-        private readonly Color accent = Color.FromArgb(112, 174, 255);
-        private readonly Color blue = Color.FromArgb(38, 99, 218);
-        private readonly Color panelColor = Color.FromArgb(19, 34, 62);
-        private readonly Color field = Color.FromArgb(31, 53, 91);
-        private readonly Color rowColor = Color.FromArgb(22, 40, 72);
+        private static readonly Color ink = Color.FromArgb(24, 26, 30);
+        private static readonly Color muted = Color.FromArgb(83, 93, 106);
+        private static readonly Color accent = Color.FromArgb(33, 83, 134);
+        private static readonly Color gold = Color.FromArgb(116, 75, 14);
+        private static readonly Color field = Color.FromArgb(242, 246, 251);
+        private static readonly Color sky = Color.FromArgb(216, 234, 255);
+        private static readonly Color pearl = Color.FromArgb(255, 234, 189);
+        private readonly System.Collections.Generic.Dictionary<Control, Label> lockedValues =
+            new System.Collections.Generic.Dictionary<Control, Label>();
         private readonly ComboBox mode;
         private readonly CheckBox adaptive;
         private readonly LinkLabel suggested;
@@ -37,8 +40,14 @@ namespace YanYun
         private Cycle displayCycle;
         private readonly NumericUpDown speed, amount, refreshInterval, idleSeconds;
         private readonly ComboBox compare, refreshKey, category, product;
-        private readonly Button start, stop, checkUpdates;
-        private bool checking, updating;
+        private readonly Button start, stop, pause, checkUpdates, selfCheck, overview;
+        private readonly Label itemName, limit, firstPrice, timing;
+        private readonly CheckBox showStatus, across;
+        private readonly Label preview, previewNote;
+        private readonly LocalSettings preferences;
+        private readonly string settingsFile;
+        private readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer { Interval = 60000 };
+        private bool checking, updating, showingSnapshot;
         private UpdateCheck.Release pendingUpdate;
         private readonly Panel settings, statistics;
         private readonly Label elapsed, period, keys, reason;
@@ -78,108 +87,142 @@ namespace YanYun
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             AutoScaleMode = AutoScaleMode.None;
-            BackColor = Color.FromArgb(10, 20, 41);
+            BackColor = field;
             DoubleBuffered = true;
             ForeColor = ink;
-            Font = new Font("Microsoft YaHei UI", 15, FontStyle.Regular, GraphicsUnit.Pixel);
-            ClientSize = new Size(1060, 692);
+            Font = new Font("Microsoft YaHei UI", 14, FontStyle.Regular, GraphicsUnit.Pixel);
+            ClientSize = new Size(1086, 624);
+            Backdrop(this);
             Icon = Icon.ExtractAssociatedIcon(typeof(Launcher).Assembly.Location);
-            var header = Block(this, 0, 0, 1060, 54, Color.FromArgb(14, 28, 57));
-            header.Controls.Add(new PictureBox { Image = Icon.ToBitmap(), Bounds = new Rectangle(22, 9, 36, 36),
-                SizeMode = PictureBoxSizeMode.Zoom });
-            Bold(Caption(header, "燕云抢购助手", 71, 9, 180, 34, 19, ink));
-            connection = Caption(header, "", 213, 11, 410, 32, 14, muted);
+            var rail = GlassPanel(12, 12, 172, 600);
+            Bold(Caption(rail, "燕云抢购助手", 15, 12, 150, 38, 17, ink));
+            connection = Caption(rail, "", 17, 506, 148, 79, 13, muted);
+            var section = Caption(this, "监测总览", 202, 7, 196, 22, 13, muted);
+            itemName = Caption(this, "", 201, 28, 376, 34, 20, ink);
+            Bold(itemName);
+            limit = Caption(this, "", 451, 28, 335, 34, 14, ink);
             var game = GameWindow.Find(optional: true);
-            connection.Text = UpdateCheck.CurrentTag + "     " + (game == null ? "未连接" : game.Description);
-            checkUpdates = ActionButton(header, "检查更新", 816, 10, 105, 34, field, ice);
+            connection.Text = ConnectionText(game);
+            checkUpdates = NavButton(rail, "检查更新", NavIcon.Update, 404);
             checkUpdates.Click += async delegate { await CheckUpdates(false); };
-            var openLogs = ActionButton(header, "日志目录", 935, 10, 105, 34, field, ice);
+            selfCheck = NavButton(rail, "环境自检", NavIcon.Check, 363);
+            selfCheck.Click += delegate { ShowStartupNotice(); };
+            var openLogs = NavButton(rail, "日志目录", NavIcon.Folder, 445);
             openLogs.Click += OpenLogs;
-            start = ActionButton(this, "开始抢购", 798, 632, 242, 44, blue, Color.White);
-            start.Font = new Font(Font.FontFamily, 17, FontStyle.Bold, GraphicsUnit.Pixel);
-            stop = ActionButton(this, "停止", 640, 632, 144, 44, field, muted);
-            stop.Enabled = false;
-            clock = Metric(0, "公示首行  /  时 : 分", "--:--", Color.FromArgb(143,198,255));
-            totals[0] = Metric(1, "本次轮次", "0", ink);
-            totals[1] = Metric(2, "抢购成功", "0", Color.FromArgb(114,209,255));
-            totals[2] = Metric(3, "失之交臂", "0", Color.FromArgb(255,153,166));
-            elapsed = Metric(4, "运行时长", "00:00:00", ice);
-            var strip = Block(this, 20, 139, 1020, 34, field);
-            strip.Controls.Add(new Panel { BackColor = accent, Bounds = new Rectangle(0, 0, 4, 34) });
-            state = Caption(strip, "等待启动", 15, 0, 310, 34, 15, ice);
-            stats = Caption(strip, "", 325, 0, 680, 34, 14, muted);
+            start = ActionButton(this, "开始抢购", 925, 20, 141, 39, ink, Color.White);
+            stop = ActionButton(this, "停止监测", 826, 20, 110, 39, Color.White, ink);
+            stop.Visible = stop.Enabled = false;
+            pause = ActionButton(this, "暂停", 945, 20, 121, 39, ink, Color.White);
+            pause.Visible = pause.Enabled = false;
+            pause.Click += delegate {
+                if (active == null) return;
+                active.TogglePause();
+                pause.Text = active.Paused ? "恢复监测" : "暂停";
+                state.Text = active.Paused ? "正在暂停" : "正在复核画面";
+            };
+            var board = GlassPanel(198, 69, 598, 487);
+            Caption(board, "首行倒计时   时 / 分", 20, 17, 186, 26, 13, muted);
+            clock = Caption(board, "--:--", 17, 43, 164, 43, 30, ink);
+            clock.Font = new Font("Segoe UI Semibold", 30, GraphicsUnit.Pixel);
+            timing = Caption(board, "等待校时", 20, 88, 221, 25, 13, accent);
+            Block(board, 249, 25, 1, 83, Color.FromArgb(30, ink));
+            Caption(board, "首行价格 / 万", 276, 17, 202, 26, 13, muted);
+            firstPrice = Caption(board, "—", 274, 43, 216, 43, 28, ink);
+            firstPrice.Font = new Font("Segoe UI Semibold", 28, GraphicsUnit.Pixel);
+            activity = Caption(board, "等待采样", 277, 88, 278, 25, 13, muted);
+            Block(board, 22, 134, 553, 1, Color.FromArgb(28, ink));
+            var plan = GlassPanel(808, 69, 260, 187);
+            Heading(plan, "连抢预览", 9);
+            preview = Caption(plan, "等待监测", 17, 57, 223, 34, 20, ink);
+            Bold(preview);
+            previewNote = Caption(plan, "开始监测后显示预计抢购数量", 18, 96, 222, 47, 13, muted);
+            previewNote.TextAlign = ContentAlignment.TopLeft;
+            Block(plan, 20, 136, 218, 1, Color.FromArgb(27, ink));
+            Caption(plan, "只看前三行，与首行相差 ≤ 1 分钟", 18, 143, 225, 28, 13, muted);
+            var metrics = GlassPanel(808, 268, 260, 288);
+            Heading(metrics, "本次监测", 9);
+            totals[0] = Metric(metrics, 0, "轮次", "0");
+            totals[1] = Metric(metrics, 1, "抢购成功", "0");
+            totals[2] = Metric(metrics, 2, "失之交臂", "0");
+            elapsed = Metric(metrics, 3, "运行时长", "00:00:00");
+
+            var strip = GlassPanel(198, 568, 870, 44);
+            state = Caption(strip, "等待启动", 17, 1, 253, 42, 14, ink);
+            Bold(state);
+            stats = Caption(strip, "请先核对商品和价格，再开始抢购", 271, 1, 582, 42, 13, muted);
             stats.TextAlign = ContentAlignment.MiddleRight;
 
-            settings = Block(this, 20, 185, 348, 491, panelColor);
-            Heading(settings, "运行设置", 0);
-            Caption(settings, "运行模式", 16, 53, 93, 23, 14, muted);
-            Caption(settings, "分类", 116, 53, 65, 23, 14, muted);
-            Caption(settings, "目标商品", 192, 53, 138, 23, 14, muted);
-            mode = Choice(settings, 17, 80, 93, "自动模式", "后台模式", "前台模式");
-            category = Choice(settings, 117, 80, 68, "自动", "珍品");
-            product = Choice(settings, 193, 80, 137, Reader.DefaultItem, "八音窍", "岁华·景星现");
+            settings = GlassPanel(198, 69, 870, 487);
+            Heading(settings, "商品与价格", 12);
+            Caption(settings, "运行模式", 461, 63, 165, 28, 14, muted);
+            Caption(settings, "分类", 300, 63, 100, 28, 14, muted);
+            Caption(settings, "目标商品", 23, 63, 211, 28, 14, muted);
+            mode = Choice(settings, 462, 98, 159, "自动模式", "后台模式", "前台模式");
+            category = Choice(settings, 301, 98, 105, "自动", "珍品");
+            product = Choice(settings, 24, 98, 253, Reader.DefaultItem, "八音窍", "岁华·景星现");
             product.DropDownStyle = ComboBoxStyle.DropDown;
             product.MaxLength = 32;
-            Caption(settings, "价格条件", 16, 119, 92, 23, 14, muted);
-            Caption(settings, "下限 / 万", 116, 119, 96, 23, 14, muted);
-            Caption(settings, "上限 / 万", 229, 119, 101, 23, 14, muted);
-            compare = Choice(settings, 17, 146, 87, "等于", "区间");
+            Caption(settings, "价格条件", 23, 151, 102, 28, 14, muted);
+            Caption(settings, "下限 / 万", 147, 151, 119, 28, 14, muted);
+            Caption(settings, "上限 / 万", 285, 151, 119, 28, 14, muted);
+            compare = Choice(settings, 24, 186, 102, "等于", "区间");
             compare.SelectedIndex = 1;
-            minimum = Number(settings, 117, 146, 100, 0, 99999.9M, 0, true);
-            amount = Number(settings, 230, 146, 100, 0, 99999.9M, 10000M, true);
+            minimum = Number(settings, 148, 186, 116, 0, 99999.9M, 0, true);
+            amount = Number(settings, 286, 186, 120, 0, 99999.9M, 10000M, true);
             product.TextChanged += delegate { amount.Value = minimum.Value = 0M; };
             compare.SelectedIndexChanged += delegate { minimum.Enabled = compare.SelectedIndex == 1; };
-            Caption(settings, "刷新键", 16, 185, 77, 23, 14, muted);
-            Caption(settings, "刷新 / ms", 116, 185, 110, 23, 14, muted);
-            Caption(settings, "空格 / ms", 229, 185, 104, 23, 14, muted);
-            refreshKey = Choice(settings, 17, 212, 87, "T");
+            Caption(settings, "刷新键", 461, 151, 80, 28, 14, muted);
+            Caption(settings, "刷新 / ms", 578, 151, 118, 28, 14, muted);
+            Caption(settings, "空格 / ms", 721, 151, 117, 28, 14, muted);
+            refreshKey = Choice(settings, 462, 186, 95, "T");
             foreach (char key in Cycle.RefreshKeys) if (key != 'T') refreshKey.Items.Add(key.ToString());
-            refreshInterval = Number(settings, 117, 212, 100, 1, 60000, 680);
-            speed = Number(settings, 230, 212, 100, 1, 1000, 8);
-            Caption(settings, "Q 后静候 / 秒", 16, 251, 150, 23, 14, muted);
-            delay = Number(settings, 17, 278, 115, 0, 65, 50);
-            adaptive = Toggle(settings, "动态刷新", 145, 274, 110, true);
-            suggested = new LinkLabel { Text = "设 1050", Bounds = new Rectangle(252, 275, 80, 30),
+            refreshInterval = Number(settings, 579, 186, 121, 1, 60000, 680);
+            speed = Number(settings, 722, 186, 120, 1, 1000, 8);
+            Caption(settings, "Q 后静候 / 秒", 461, 235, 158, 28, 14, muted);
+            delay = Number(settings, 462, 270, 119, 0, 65, 50);
+            adaptive = Toggle(settings, "动态刷新", 596, 267, 118, true);
+            suggested = new LinkLabel { BackColor = Color.Transparent, Text = "设为 1050 ms", Bounds = new Rectangle(717, 268, 124, 30),
                 TextAlign = ContentAlignment.MiddleRight, LinkColor = accent, LinkBehavior = LinkBehavior.HoverUnderline };
             suggested.Click += delegate { refreshInterval.Value = 1050; };
             settings.Controls.Add(suggested);
-            Block(settings, 18, 324, 312, 1, field);
-            repeat = Toggle(settings, "成功后继续监测", 18, 339, 300, false);
-            var showStatus = Toggle(settings, "悬浮窗", 18, 380, 88, false);
-            var across = Toggle(settings, "跨窗口显示", 111, 380, 125, true);
-            var reset = ActionButton(settings, "位置复位", 237, 381, 94, 30, field, ice);
-            autoReturn = Toggle(settings, "空闲", 18, 423, 70, true);
-            idleSeconds = Number(settings, 89, 426, 74, 3, 600, 3);
-            idleLabel = Caption(settings, "秒后切回燕云", 174, 425, 151, 29, 14, muted);
+            repeat = Toggle(settings, "成功后继续监测", 654, 95, 188, false);
+            showStatus = Toggle(settings, "悬浮窗", 24, 319, 104, false);
+            across = Toggle(settings, "跨窗口显示", 141, 319, 134, true);
+            var reset = ActionButton(settings, "位置复位", 285, 320, 123, 30, Color.White, ink);
+            autoReturn = Toggle(settings, "空闲", 462, 330, 88, true);
+            idleSeconds = Number(settings, 556, 332, 80, 3, 600, 3);
+            idleLabel = Caption(settings, "秒后切回燕云", 650, 330, 172, 32, 14, muted);
+            Caption(settings, "切换商品后请重新设价。金色价格比上限低至少 5%。", 22, 220, 392, 40, 13, muted);
+            Heading(settings, "窗口显示", 263);
+            Block(settings, 435, 26, 1, 360, Color.FromArgb(40, ink));
+            Bold(Caption(settings, "监测与按键", 461, 18, 220, 34, 16, ink));
+            Caption(settings, "开始监测或正常退出时自动保存设置", 22, 417, 572, 43, 13, muted);
             mode.SelectedIndexChanged += delegate { SetMode(); };
             autoReturn.CheckedChanged += delegate { idleSeconds.Enabled = autoReturn.Checked && active == null; };
             SetMode();
-
-            var board = Block(this, 382, 185, 658, 263, panelColor);
-            Heading(board, "公示列表", 0);
-            sortStatus = Caption(board, "等待公示", 205, 9, 435, 34, 14, ice);
+            Heading(board, "公示列表", 145);
+            sortStatus = Caption(board, "等待公示", 158, 152, 419, 34, 13, muted);
             sortStatus.TextAlign = ContentAlignment.MiddleRight;
-            string[] columns = { "序号", "价格 / 万", "库存", "时 : 分", "状态", "目标" };
-            int[] xs = { 18, 89, 218, 302, 413, 558, 648 };
+            string[] columns = { "序号", "价格 / 万", "库存", "倒计时", "状态", "预计顺序" };
+            int[] xs = { 10, 68, 207, 276, 368, 481, 562 };
             for (int i = 0; i < 6; i++)
             {
-                var line = Block(board, 0, 45 + i * 31, 658, 31, i == 0 ? field : i % 2 == 0 ? rowColor : panelColor);
+                var line = Block(board, 13, 198 + i * 39, 572, 39, i == 0 ? Color.FromArgb(19, ink) : i % 2 == 0 ? Color.FromArgb(78, Color.White) : Color.Transparent);
                 for (int j = 0; j < 6; j++)
                 {
                     var cell = Caption(line, i == 0 ? columns[j] : j == 0 ? i.ToString("00") : "—",
-                        xs[j], 0, xs[j+1] - xs[j], 31, i == 0 ? 13 : 14, i == 0 || j == 0 ? muted : ink);
-                    if (i > 0) cells[i-1,j] = cell;
+                        xs[j], 0, xs[j+1] - xs[j], 39, i == 0 ? 13 : 14, i == 0 || j == 0 ? muted : ink);
+                    if (i == 0) continue;
+                    cells[i-1,j] = cell;
+                    if (j == 1) cell.Font = new Font("Segoe UI Semibold", 15, FontStyle.Regular, GraphicsUnit.Pixel);
+                    if (j == 3) cell.Font = new Font("Segoe UI", 15, FontStyle.Regular, GraphicsUnit.Pixel);
                 }
             }
-            activity = Caption(board, "", 17, 231, 241, 30, 13, muted);
-            pace = Caption(board, "", 260, 231, 380, 30, 13, muted);
-            pace.TextAlign = ContentAlignment.MiddleRight;
-
-            var records = Block(this, 382, 460, 658, 160, panelColor);
-            var liveTab = ActionButton(records, "运行日志", 13, 10, 96, 32, blue, ink);
-            var historyTab = ActionButton(records, "历史记录", 116, 10, 96, 32, panelColor, muted);
-            var totalsTab = ActionButton(records, "运行统计", 219, 10, 96, 32, panelColor, muted);
-            var today = ActionButton(records, "打开今日日志", 522, 10, 123, 32, field, ice);
+            pace = Caption(board, "", 20, 442, 555, 28, 13, muted);
+            var records = GlassPanel(198, 69, 870, 487);
+            var recordTitle = Caption(records, "", 21, 13, 372, 42, 17, ink);
+            Bold(recordTitle);
+            var today = ActionButton(records, "打开今日日志", 693, 16, 154, 38, Color.White, ink);
             today.Click += delegate {
                 string file = Path.Combine(logDirectory, DateTime.Now.ToString("yyyy-MM-dd") + ".log");
                 if (!File.Exists(file)) { OpenLogs(null, null); return; }
@@ -189,30 +232,72 @@ namespace YanYun
             var live = LogBox(records);
             var history = LogBox(records);
             history.Visible = false;
-            statistics = Block(records, 13, 46, 632, 111, panelColor);
+            statistics = Block(records, 21, 79, 822, 368, Color.Transparent);
             statistics.Visible = false;
             string[] names = { "识别帧数", "公示读全", "跳过帧数" };
             for (int i = 0; i < 3; i++)
             {
-                Caption(statistics, names[i], i*211+3, 0, 90, 30, 14, muted);
-                totals[i+3] = Caption(statistics, "0", i*211+99, 0, 100, 30, 17, ice);
+                Caption(statistics, names[i], i*270+3, 0, 96, 42, 17, muted);
+                totals[i+3] = Caption(statistics, "0", i*270+110, 0, 155, 42, 23, ink);
             }
-            period = Caption(statistics, "", 3, 32, 610, 26, 14, muted);
-            keys = Caption(statistics, "按键累计    Q  0    E  0    刷新  0    空格  0", 3, 59, 610, 30, 14, ink);
-            reason = Caption(statistics, "尚未启动", 3, 86, 610, 25, 14, muted);
-            var tabs = new[] { liveTab, historyTab, totalsTab };
-            foreach (var tab in tabs) tab.Click += delegate {
-                foreach (var other in tabs)
+            period = Caption(statistics, "", 3, 78, 810, 39, 16, muted);
+            keys = Caption(statistics, "按键累计    Q  0    E  0    刷新  0    空格  0", 3, 136, 810, 39, 16, ink);
+            reason = Caption(statistics, "尚未启动", 3, 194, 810, 60, 16, muted);
+            Caption(rail, "工作区", 16, 61, 138, 25, 13, muted);
+            overview = NavButton(rail, "监测总览", NavIcon.Overview, 97);
+            var edit = NavButton(rail, "运行设置", NavIcon.Settings, 138);
+            var liveTab = NavButton(rail, "运行日志", NavIcon.Logs, 179);
+            var historyTab = NavButton(rail, "历史记录", NavIcon.History, 220);
+            var totalsTab = NavButton(rail, "运行统计", NavIcon.Stats, 261);
+            Block(rail, 17, 319, 138, 1, Color.FromArgb(37, ink));
+            Block(rail, 17, 500, 138, 1, Color.FromArgb(37, ink));
+            Caption(rail, "工具", 16, 332, 134, 23, 13, muted);
+            var tabs = new[] { overview, edit, liveTab, historyTab, totalsTab };
+            foreach (GlassButton tab in tabs) tab.Click += delegate {
+                foreach (GlassButton other in tabs)
                 {
-                    other.BackColor = tab == other ? blue : panelColor;
-                    other.ForeColor = tab == other ? ink : muted;
+                    other.Surface = tab == other ? ink : Color.Transparent;
+                    other.ForeColor = tab == other ? Color.White : ink;
+                    other.Invalidate();
                 }
+                section.Text = tab.Text;
+                plan.Visible = board.Visible = metrics.Visible = tab == overview;
+                settings.Visible = tab == edit;
+                records.Visible = tab == liveTab || tab == historyTab || tab == totalsTab;
+                recordTitle.Text = tab.Text;
                 live.Visible = tab == liveTab;
                 history.Visible = tab == historyTab;
                 statistics.Visible = tab == totalsTab;
                 if (tab == historyTab) LoadHistory(history);
             };
+            settings.Visible = records.Visible = false;
+            ((GlassButton)overview).Surface = ink;
+            overview.ForeColor = Color.White;
+            var details = ActionButton(metrics, "查看详细统计", 18, 231, 221, 36, Color.White, ink);
+            details.Click += delegate { totalsTab.PerformClick(); };
+            var back = ActionButton(settings, "返回总览", 681, 417, 162, 44, Color.White, ink);
+            back.Click += delegate { overview.PerformClick(); };
+            product.TextChanged += UpdateTarget;
+            amount.ValueChanged += UpdateTarget;
+            minimum.ValueChanged += UpdateTarget;
+            compare.SelectedIndexChanged += UpdateTarget;
+            mode.SelectedIndexChanged += UpdateTarget;
+            UpdateTarget(null, EventArgs.Empty);
+            foreach (Control input in new Control[] { mode, category, product, compare, minimum, amount,
+                refreshKey, refreshInterval, speed, delay, idleSeconds })
+            {
+                var value = Caption(settings, "", input.Left, input.Top, input.Width, 28, 15, ink);
+                value.TextAlign = ContentAlignment.MiddleCenter;
+                value.Visible = false;
+                lockedValues.Add(input, value);
+            }
             var tips = new ToolTip();
+            tips.SetToolTip(pause, "暂停期间不发送按键，游戏倒计时仍会继续。恢复后重新识别。");
+            foreach (var part in new[] { preview, previewNote })
+                tips.SetToolTip(part, "按时间排序的前三行估算，连续符合金额且与首行相差不超过 1 分钟。触发时再复核。");
+            const string hint = "金色表示价格比上限低至少 5%，是否抢购仍按价格条件判断。";
+            tips.SetToolTip(firstPrice, hint);
+            for (int row = 0; row < 5; row++) tips.SetToolTip(cells[row,1], hint);
             tips.SetToolTip(start, "连按可能超价、重复购买或封号。识别到月卡领取页会自动领取。");
             tips.SetToolTip(mode, "自动模式跟随燕云窗口焦点切换前后台，不主动切回。允许遮挡，请勿最小化游戏。");
             tips.SetToolTip(delay, "从 Q 开始计时，单条 70 秒，连抢仅首次静候。");
@@ -249,9 +334,15 @@ namespace YanYun
                 if (!showStatus.Checked) overlay.Hide();
             };
             start.Click += Start;
+            settingsFile = Path.Combine(logDirectory, "settings.json");
+            try { preferences = LocalSettings.Load(settingsFile); }
+            catch (Exception ex) { stats.Text = "设置读取失败，请核对参数"; log.Write(stats.Text + " " + ex.Message); }
+            if (preferences == null) preferences = new LocalSettings();
+            else RestoreSettings();
+            updateTimer.Tick += async delegate { await CheckUpdates(true); };
             Shown += async delegate {
                 ShowStartupNotice();
-                if (!IsDisposed && !Disposing) await CheckUpdates(true);
+                if (!IsDisposed && !Disposing) { updateTimer.Start(); await CheckUpdates(true); }
             };
             stop.Click += delegate { if (active != null) active.Stop(); };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
@@ -264,12 +355,79 @@ namespace YanYun
             };
             FormClosed += delegate
             {
+                updateTimer.Dispose();
+                SaveSettings();
                 tips.Dispose();
                 overlayTimer.Dispose();
                 overlay.Dispose();
                 log.Write("助手退出");
                 log.Dispose();
             };
+        }
+
+        private static string ConnectionText(GameWindow window)
+        {
+            return "版本  " + UpdateCheck.CurrentTag + "\r\n" +
+                (window == null ? "游戏未连接" : window.Description.Replace("     ", "\r\n"));
+        }
+
+        private void UpdateTarget(object sender, EventArgs args)
+        {
+            string item = Reader.ResolveItem(product.Text);
+            itemName.Text = item.Length == 0 ? "未选择商品" : item;
+            if (showingSnapshot) ClearSnapshot();
+            itemName.Width = Math.Min(347, TextRenderer.MeasureText(itemName.Text, itemName.Font).Width + 8);
+            limit.Left = itemName.Right + 12;
+            limit.Width = 812 - limit.Left;
+            string price = amount.Value <= 0 ? "请设置价格" :
+                compare.SelectedIndex == 0 ? "仅限 " + amount.Value.ToString("0.#") + " 万" :
+                minimum.Value == 0 ? "不高于 " + amount.Value.ToString("0.#") + " 万" :
+                minimum.Value.ToString("0.#") + " 至 " + amount.Value.ToString("0.#") + " 万";
+            limit.Text = price + "     ·     " + mode.Text;
+        }
+
+        private void RestoreSettings()
+        {
+            var s = preferences;
+            mode.SelectedIndex = s.Mode;
+            category.SelectedIndex = s.Category;
+            product.Text = s.Item;
+            compare.SelectedIndex = s.Compare;
+            minimum.Value = s.Floor;
+            amount.Value = s.Amount;
+            refreshKey.SelectedItem = s.Key;
+            refreshInterval.Value = s.Interval;
+            speed.Value = s.Space;
+            delay.Value = s.Delay;
+            adaptive.Checked = s.Adaptive;
+            repeat.Checked = s.Repeat;
+            across.Checked = s.Across;
+            showStatus.Checked = s.Overlay;
+            autoReturn.Checked = s.Return;
+            idleSeconds.Value = s.Idle;
+        }
+
+        private void SaveSettings()
+        {
+            var s = preferences;
+            s.Mode = mode.SelectedIndex;
+            s.Category = category.SelectedIndex;
+            s.Item = product.Text;
+            s.Compare = compare.SelectedIndex;
+            s.Floor = minimum.Value;
+            s.Amount = amount.Value;
+            s.Key = refreshKey.Text;
+            s.Interval = (int)refreshInterval.Value;
+            s.Space = (int)speed.Value;
+            s.Delay = (int)delay.Value;
+            s.Adaptive = adaptive.Checked;
+            s.Repeat = repeat.Checked;
+            s.Across = across.Checked;
+            s.Overlay = showStatus.Checked;
+            s.Return = autoReturn.Checked;
+            s.Idle = (int)idleSeconds.Value;
+            try { s.Save(settingsFile); }
+            catch (Exception ex) { log.Write("保存设置失败 " + ex.Message); }
         }
 
         private void SetMode()
@@ -279,11 +437,76 @@ namespace YanYun
 
         }
 
+        private static GraphicsPath Rounded(Rectangle rect, int radius)
+        {
+            var path = new GraphicsPath();
+            int d = radius * 2;
+            path.AddArc(rect.Left, rect.Top, d, d, 180, 90);
+            path.AddArc(rect.Right - d, rect.Top, d, d, 270, 90);
+            path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+            path.AddArc(rect.Left, rect.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        // Cache the optics once. Live OCR updates only need to repaint text.
+        private static void SetSurface(Control control, Action<Graphics> draw)
+        {
+            var image = new Bitmap(control.ClientSize.Width, control.ClientSize.Height);
+            using (var g = Graphics.FromImage(image))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                draw(g);
+            }
+            control.BackgroundImageLayout = ImageLayout.None;
+            control.BackgroundImage = image;
+            control.Disposed += delegate { image.Dispose(); };
+        }
+
+        private static void Backdrop(Form form)
+        {
+            SetSurface(form, g => {
+                using (var light = new LinearGradientBrush(form.ClientRectangle, sky, pearl, 36f))
+                {
+                    light.InterpolationColors = new ColorBlend {
+                        Colors = new[] { Color.FromArgb(220, 229, 240), Color.FromArgb(233, 237, 242),
+                            Color.FromArgb(239, 236, 229), Color.FromArgb(212, 224, 239) },
+                        Positions = new[] { 0f, .37f, .66f, 1f } };
+                    g.FillRectangle(light, form.ClientRectangle);
+                }
+                using (var gleam = new LinearGradientBrush(form.ClientRectangle,
+                    Color.FromArgb(98, Color.White), Color.FromArgb(0, Color.White), 60f))
+                {
+                    g.FillEllipse(gleam, -230, -255, 940, 535);
+                    g.FillEllipse(gleam, 442, 219, 940, 610);
+                }
+            });
+        }
+
+        private Panel GlassPanel(int x, int y, int width, int height)
+        {
+            var panel = Block(this, x, y, width, height, field);
+            SetSurface(panel, g => {
+                g.DrawImageUnscaled(BackgroundImage, -x, -y);
+                var rect = new Rectangle(1, 1, width - 3, height - 4);
+                using (var shape = Rounded(rect, Math.Min(16, rect.Height / 2)))
+                using (var glass = new LinearGradientBrush(rect,
+                    Color.FromArgb(228, Color.White),
+                    Color.FromArgb(158, Color.White), 70f))
+                using (var shade = new Pen(Color.FromArgb(36, ink), 3))
+                using (var rim = new Pen(Color.FromArgb(235, Color.White), 1.6f))
+                {
+                    g.DrawPath(shade, shape);
+                    g.FillPath(glass, shape);
+                    g.DrawPath(rim, shape);
+                }
+            });
+            return panel;
+        }
+
         private void Heading(Control panel, string text, int y)
         {
-            panel.Controls.Add(new Panel { BackColor = accent, Bounds = new Rectangle(18, y+19, 4, 17) });
-            var title = Caption(panel, text, 33, y+9, 220, 36, 18, ink);
-            title.Font = new Font(Font.FontFamily, 17, FontStyle.Bold, GraphicsUnit.Pixel);
+            Bold(Caption(panel, text, 17, y+6, 138, 34, 16, ink));
         }
 
         private ComboBox Choice(Control panel, int x, int y, int width, params string[] names)
@@ -299,7 +522,7 @@ namespace YanYun
                 box.ItemHeight = 22;
                 box.DrawItem += delegate(object sender, DrawItemEventArgs e) {
                     if (e.Index < 0) return;
-                    Color fill = (e.State & DrawItemState.Selected) != 0 && box.DroppedDown ? blue : field;
+                    Color fill = (e.State & DrawItemState.Selected) != 0 && box.DroppedDown ? sky : field;
                     using (var brush = new SolidBrush(fill)) e.Graphics.FillRectangle(brush, e.Bounds);
                     TextRenderer.DrawText(e.Graphics, box.Items[e.Index].ToString(), box.Font, e.Bounds,
                         ink, fill,
@@ -314,20 +537,141 @@ namespace YanYun
 
         private NumericUpDown Number(Control panel, int x, int y, int width, decimal min, decimal max, decimal value, bool price = false)
         {
-            var field = new NumericUpDown { Location = new Point(x, y), Width = width, Minimum = min, Maximum = max,
+            var number = new NumericUpDown { Location = new Point(x, y), Width = width, Minimum = min, Maximum = max,
                 DecimalPlaces = price ? 1 : 0, Increment = price ? 0.1M : 1M, Value = value, TextAlign = HorizontalAlignment.Center };
-            field.BackColor = this.field;
-            field.ForeColor = ink;
-            field.BorderStyle = BorderStyle.FixedSingle;
-            panel.Controls.Add(field);
-            return field;
+            number.BackColor = field;
+            number.ForeColor = ink;
+            number.BorderStyle = BorderStyle.FixedSingle;
+            panel.Controls.Add(number);
+            return number;
         }
 
         private CheckBox Toggle(Control panel, string text, int x, int y, int width, bool check)
         {
-            var box = new CheckBox { Text = text, Bounds = new Rectangle(x, y, width, 32), Checked = check };
+            var box = new GlassSwitch { Text = text, Bounds = new Rectangle(x, y, width, 32), Checked = check };
             panel.Controls.Add(box);
             return box;
+        }
+
+        // Run only while moving. Starting from the displayed value allows a quick reversal.
+        private sealed class Transition : IDisposable
+        {
+            private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 15 };
+            private readonly Stopwatch clock = new Stopwatch();
+            private readonly Control owner;
+            private float from, to;
+            public float Value { get; private set; }
+
+            public Transition(Control control)
+            {
+                owner = control;
+                timer.Tick += delegate {
+                    float t = Math.Min(1f, clock.ElapsedMilliseconds / 175f);
+                    Value = from + (to - from) * t * t * (3 - 2 * t);
+                    if (t >= 1) { timer.Stop(); Value = to; }
+                    owner.Invalidate();
+                };
+                owner.Disposed += delegate { Dispose(); };
+            }
+
+            public void Move(bool on)
+            {
+                from = Value;
+                to = on ? 1 : 0;
+                if (!owner.IsHandleCreated || !owner.Visible || !SystemInformation.IsMenuAnimationEnabled ||
+                    SystemInformation.HighContrast || from == to)
+                {
+                    timer.Stop();
+                    Value = to;
+                    owner.Invalidate();
+                    return;
+                }
+                clock.Restart();
+                timer.Start();
+            }
+
+            public void Dispose() { timer.Dispose(); }
+        }
+
+        // A raised lens with a translucent centre, a bright upper lip and a soft lower edge.
+        private static void DrawLens(Graphics g, Rectangle rect, bool dark)
+        {
+            int radius = rect.Width / 2;
+            for (int i = 2; i >= 0; i--)
+            {
+                var shadow = Rectangle.Inflate(rect, i, i);
+                shadow.Offset(0, 1);
+                using (var path = Rounded(shadow, radius + i))
+                using (var brush = new SolidBrush(Color.FromArgb(10 + (2 - i) * 6, 30, 56, 85)))
+                    g.FillPath(brush, path);
+            }
+            using (var path = Rounded(rect, radius))
+            using (var glass = new LinearGradientBrush(rect, Color.White, sky, 72f))
+            using (var edge = new LinearGradientBrush(rect, Color.White, Color.FromArgb(157, 183, 211), 65f))
+            using (var rim = new Pen(edge, 1f))
+            {
+                glass.InterpolationColors = new ColorBlend {
+                    Colors = dark ? new[] { Color.FromArgb(156, 175, 200), Color.FromArgb(38, 48, 64), Color.FromArgb(98, 123, 150) }
+                        : new[] { Color.White, Color.FromArgb(224, 241, 246, 251), Color.FromArgb(193, 219, 241) },
+                    Positions = new[] { 0f, .52f, 1f } };
+                g.FillPath(glass, path);
+                g.DrawPath(rim, path);
+            }
+            using (var light = new Pen(Color.FromArgb(190, Color.White), 1f))
+                g.DrawArc(light, rect.X + 1, rect.Y + 1, rect.Width - 2, rect.Width - 2, 204, 93);
+        }
+
+        private static void RestoreBackground(Control control, Graphics g)
+        {
+            var parent = control.Parent;
+            if (parent != null && parent.BackgroundImage != null)
+                g.DrawImage(parent.BackgroundImage, control.ClientRectangle, control.Bounds, GraphicsUnit.Pixel);
+            else
+                g.Clear(parent == null ? control.BackColor : parent.BackColor);
+        }
+
+        private sealed class GlassSwitch : CheckBox
+        {
+            private readonly Transition slide;
+            public GlassSwitch()
+            {
+                DoubleBuffered = true;
+                BackColor = Color.Transparent;
+                Cursor = Cursors.Hand;
+                slide = new Transition(this);
+                CheckedChanged += delegate { slide.Move(Checked); };
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                var g = e.Graphics;
+                RestoreBackground(this, g);
+                if (SystemInformation.HighContrast) { base.OnPaint(e); return; }
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                var track = new Rectangle(5, 7, 40, 18);
+                using (var path = Rounded(track, 9))
+                using (var baseFill = new LinearGradientBrush(track, Color.FromArgb(177, 190, 207), field, 90f))
+                using (var tint = new SolidBrush(Color.FromArgb((int)(slide.Value * (Enabled ? 240 : 120)), ink)))
+                using (var rim = new Pen(Color.FromArgb(78, 45, 64, 86)))
+                {
+                    g.FillPath(baseFill, path);
+                    g.FillPath(tint, path);
+                    g.DrawPath(rim, path);
+                }
+                int x = 14 + (int)Math.Round(22 * slide.Value);
+                DrawLens(g, new Rectangle(x - 11, 3, 22, 26), Checked && Enabled);
+                using (var pen = new Pen(Checked && Enabled ? Color.White : muted, 1.8f))
+                {
+                    pen.StartCap = pen.EndCap = LineCap.Round;
+                    pen.LineJoin = LineJoin.Round;
+                    if (Checked) g.DrawLines(pen, new[] { new Point(x-4,16), new Point(x-1,19), new Point(x+4,13) });
+                    else g.DrawLine(pen, x-3, 16, x+3, 16);
+                }
+                var label = new Rectangle(56, 0, Width - 56, Height);
+                TextRenderer.DrawText(g, Text, Font, label, Enabled ? ForeColor : muted,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+                if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, label);
+            }
         }
 
         private Panel Block(Control parent, int x, int y, int width, int height, Color color)
@@ -342,19 +686,20 @@ namespace YanYun
             label.Font = new Font(label.Font, FontStyle.Bold);
         }
 
-        private Label Metric(int index, string name, string value, Color color)
+        private Label Metric(Panel panel, int index, string name, string value)
         {
-            var card = Block(this, 20 + index * 206, 65, 196, 64, panelColor);
-            Caption(card, name, 14, 4, 174, 23, 13, muted);
-            var label = Caption(card, value, 13, 24, 176, 36, 21, color);
-            Bold(label);
+            int y = 54 + index * 41;
+            Caption(panel, name, 19, y, 94, 39, 14, muted);
+            var label = Caption(panel, value, 122, y, 116, 39, 16, ink);
+            label.Font = new Font("Segoe UI Semibold", 16, GraphicsUnit.Pixel);
+            label.TextAlign = ContentAlignment.MiddleRight;
             return label;
         }
 
         private ListBox LogBox(Control panel)
         {
-            var box = new ListBox { Bounds = new Rectangle(13, 49, 632, 103),
-                BackColor = BackColor, ForeColor = ice, BorderStyle = BorderStyle.None,
+            var box = new ListBox { Bounds = new Rectangle(23, 74, 822, 388),
+                BackColor = field, ForeColor = ink, BorderStyle = BorderStyle.None,
                 IntegralHeight = false, HorizontalScrollbar = true, Font = new Font(Font.FontFamily, 14, GraphicsUnit.Pixel) };
             panel.Controls.Add(box);
             return box;
@@ -393,10 +738,51 @@ namespace YanYun
             }
         }
 
+        private int ShowPreview(Cycle cycle, Reading rows)
+        {
+            int count = cycle.PreviewCount(rows);
+            preview.ForeColor = ink;
+            if (active != null && active.Paused)
+            {
+                preview.Text = "已暂停";
+                previewNote.Text = "恢复监测后重新读取列表";
+            }
+            else if (cycle.Buying || cycle.Returning)
+            {
+                preview.Text = cycle.Returning ? "本轮已结束" : "正在抢第 " + cycle.ListingNumber + " 条";
+                previewNote.Text = "返回公示页后自动更新预览";
+            }
+            else if (rows == null || !rows.PublicPrices[0].HasValue || String.IsNullOrEmpty(rows.PublicClocks[0]))
+            {
+                preview.Text = "等待读取";
+                previewNote.Text = "正在确认首行价格和倒计时";
+            }
+            else if (count == 0)
+            {
+                preview.Text = "暂不抢购";
+                previewNote.Text = "首行价格不符合设置，继续监测";
+            }
+            else
+            {
+                preview.Text = count == 1 ? "预计只抢 1 条" : "预计连抢 " + count + " 条";
+                preview.ForeColor = count > 1 ? accent : ink;
+                previewNote.Text = count > 1 ? "前 " + count + " 行均符合条件，开抢前再次核对" :
+                    !rows.PublicPrices[1].HasValue || String.IsNullOrEmpty(rows.PublicClocks[1]) ?
+                    "第 2 行信息不全，暂按首行估算" :
+                    !cycle.Eligible(rows.PublicPrices[1]) ? "第 2 行价格不符合设置" :
+                    "第 2 行与首行的时间差不符合连抢条件";
+                return count;
+            }
+            return 0;
+        }
+
         private void UpdateBoard(MarketSession session, Cycle cycle)
         {
             var rows = session.Listings;
-            sortStatus.Text = session.Page + "   /   " + session.Verification + "   ·   " + (cycle.Timing ?? "等待校时");
+            int count = ShowPreview(cycle, rows);
+            bool paused = active != null && active.Paused;
+            sortStatus.Text = paused ? "已暂停，显示上次采样" : session.Page + "   /   " + session.Verification;
+            timing.Text = paused ? "已暂停" : cycle.Timing ?? "等待校时";
             pace.Text = String.Format("{0}  {1} ms     ·     动态 OCR  {2} ms",
                 cycle.RefreshKey, cycle.CurrentRefreshMs, session.ScanMs);
             if (rows != null)
@@ -411,16 +797,23 @@ namespace YanYun
                 bool eligible = cycle.Eligible(price);
                 bool marked = i == 0 && cycle.Locked;
                 cells[i,1].Text = price.HasValue ? price.Value.ToString("0.0") : "—";
+                cells[i,1].ForeColor = cycle.GoodPrice(price) ? gold : ink;
+                if (i == 0)
+                {
+                    firstPrice.Text = cells[i,1].Text;
+                    firstPrice.ForeColor = cells[i,1].ForeColor;
+                }
                 cells[i,2].Text = rows != null && rows.Stock[i].HasValue ? rows.Stock[i].ToString() : "—";
                 cells[i,3].Text = String.IsNullOrEmpty(when) ? "—" : when;
                 cells[i,4].Text = marked ? "首行复核" : !price.HasValue ? "—" : !eligible ? "金额不符" :
                     String.IsNullOrEmpty(when) ? "复核中" : i == 0 ? "监测中" : "候选";
-                if (marked && cycle.Buying) cells[i,4].Text = "已锁定";
-                if (cycle.Returning && i == 0) cells[i,4].Text = "已结束";
+                if (paused) cells[i,4].Text = "已暂停";
+                else if (marked && cycle.Buying) cells[i,4].Text = "已锁定";
+                if (!paused && cycle.Returning && i == 0) cells[i,4].Text = "已结束";
                 cells[i,4].ForeColor = eligible || marked ? accent : muted;
-                cells[i,5].Text = marked ? "目标" : "—";
-                cells[i,5].ForeColor = ice;
-                if (i == 0) cells[i,0].Parent.BackColor = marked || eligible ? field : panelColor;
+                cells[i,5].Text = paused ? "—" : i < count ? "第 " + (i + 1) + " 条" : marked && cycle.Buying ? "已触发" : "—";
+                cells[i,5].ForeColor = i < count ? ink : muted;
+                if (i == 0) cells[i,0].Parent.BackColor = marked || eligible ? sky : Color.Transparent;
             }
         }
 
@@ -439,32 +832,285 @@ namespace YanYun
             reason.Text = "停止原因    " + (endReason ?? "监测中");
         }
 
+        private sealed class GlassLabel : Label
+        {
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                // Grayscale antialiasing avoids colored subpixel fringes on the glass.
+                e.Graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                base.OnPaint(e);
+            }
+        }
+
         private Label Caption(Control parent, string text, int x, int y, int w, int h, int size, Color color)
         {
-            var label = new Label { Text = text, BackColor = Color.Transparent, AutoEllipsis = true, UseMnemonic = false, Bounds = new Rectangle(x, y, w, h),
+            var label = new GlassLabel { Text = text, UseCompatibleTextRendering = true, BackColor = Color.Transparent, AutoEllipsis = true, UseMnemonic = false, Bounds = new Rectangle(x, y, w, h),
                 ForeColor = color, Font = new Font(Font.FontFamily, size, FontStyle.Regular, GraphicsUnit.Pixel),
                 TextAlign = ContentAlignment.MiddleLeft };
             parent.Controls.Add(label);
             return label;
         }
 
-        private Button ActionButton(Control panel, string text, int x, int y, int width, int height, Color bg, Color fg)
+        private enum NavIcon { None, Overview, Settings, Logs, History, Stats, Check, Update, Folder }
+
+        private sealed class GlassButton : Button
         {
-            var button = new Button { Text = text, Bounds = new Rectangle(x, y, width, height), BackColor = bg,
-                ForeColor = fg, FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand };
-            button.FlatAppearance.BorderSize = 0;
-            button.Paint += delegate(object sender, PaintEventArgs e) {
-                if (button.Enabled) return;
-                e.Graphics.Clear(field);
-                TextRenderer.DrawText(e.Graphics, button.Text, button.Font, button.ClientRectangle,
-                    muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-            };
+            public Color Surface;
+            private readonly NavIcon icon;
+            private readonly Transition lift;
+            private int highlight = -1;
+            private bool pressed;
+
+            public GlassButton(NavIcon icon)
+            {
+                this.icon = icon;
+                if (icon != NavIcon.None) lift = new Transition(this);
+                FlatStyle = FlatStyle.Flat;
+                FlatAppearance.BorderSize = 0;
+                SetStyle(ControlStyles.Opaque, true);
+                DoubleBuffered = true;
+                Cursor = Cursors.Hand;
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                base.OnMouseMove(e);
+                if (highlight < 0 && lift != null) lift.Move(true);
+                if (highlight != e.X) { highlight = e.X; Invalidate(); }
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                base.OnMouseLeave(e);
+                if (lift != null) lift.Move(false);
+                highlight = -1;
+                pressed = false;
+                Invalidate();
+            }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                base.OnMouseDown(e);
+                pressed = e.Button == MouseButtons.Left;
+                Invalidate();
+            }
+
+            protected override void OnMouseUp(MouseEventArgs e)
+            {
+                base.OnMouseUp(e);
+                pressed = false;
+                Invalidate();
+            }
+
+            private void DrawIcon(Graphics g)
+            {
+                var state = g.Save();
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                float t = Enabled ? lift.Value : 0;
+                g.TranslateTransform(23, 18 + (pressed ? 1 : -2 * t));
+                DrawLens(g, new Rectangle(-12, -12, 24, 24), false);
+                using (var p = new Pen(Enabled ? ink : muted, 1.65f))
+                {
+                    p.StartCap = p.EndCap = LineCap.Round;
+                    p.LineJoin = LineJoin.Round;
+                    switch (icon)
+                    {
+                        case NavIcon.Overview:
+                            g.DrawArc(p, -4, -6, 8, 8, 195, 150);
+                            g.DrawLine(p, -6, 0, 6, 0);
+                            g.DrawBezier(p, -5, 4, -1, 1, 1, 7, 5, 4);
+                            break;
+                        case NavIcon.Settings:
+                            for (int i = -1; i <= 1; i += 2)
+                            {
+                                float x = i * (3 - 5 * t);
+                                g.DrawLine(p, -6, i*3, x-2, i*3);
+                                g.DrawLine(p, x+2, i*3, 6, i*3);
+                                g.DrawEllipse(p, x-2, i*3-2, 4, 4);
+                            }
+                            break;
+                        case NavIcon.Logs:
+                            using (var page = Rounded(new Rectangle(-5, -6, 10, 12), 2)) g.DrawPath(p, page);
+                            g.DrawLine(p, -2, -2, 2, -2);
+                            g.DrawLine(p, -2, 2, 1, 2);
+                            break;
+                        case NavIcon.History:
+                            g.DrawArc(p, -6, -6, 12, 12, 210, 305);
+                            g.DrawLines(p, new[] { new Point(-6,-6), new Point(-6,-2), new Point(-3,-2) });
+                            g.DrawLines(p, new[] { new Point(0,-3), new Point(0,0), new Point(2,2) });
+                            break;
+                        case NavIcon.Stats:
+                            p.Width = 2.6f;
+                            g.DrawLine(p, -5, 4, -5, 1 - 3*t);
+                            g.DrawLine(p, 0, 4, 0, -5 + t);
+                            g.DrawLine(p, 5, 4, 5, -2 - 4*t);
+                            break;
+                        case NavIcon.Check:
+                            g.DrawEllipse(p, -6, -6, 12, 12);
+                            g.DrawLines(p, new[] { new Point(-3,0), new Point(-1,2), new Point(3,-2) });
+                            break;
+                        case NavIcon.Update:
+                            g.RotateTransform(t * 60);
+                            for (int i = 0; i < 2; i++)
+                            {
+                                g.DrawArc(p, -6, -6, 12, 12, 195, 126);
+                                g.DrawLines(p, new[] { new Point(5,-6), new Point(5,-3), new Point(2,-3) });
+                                g.RotateTransform(180);
+                            }
+                            break;
+                        case NavIcon.Folder:
+                            g.DrawPolygon(p, new[] { new Point(-6,-5), new Point(-2,-5), new Point(0,-3),
+                                new Point(6,-3), new Point(6,5), new Point(-6,5) });
+                            g.DrawLine(p, -6, 0, 6, 0);
+                            break;
+                    }
+                }
+                g.Restore(state);
+            }
+
+            // Supersample only the shape. Keep text and icons on the native pixel grid.
+            private void DrawSurface(Graphics target, bool hover, bool focus)
+            {
+                const int scale = 4;
+                bool dark = Enabled && Surface == ink;
+                var rect = new Rectangle(0, 0, Width * scale, Height * scale);
+                using (var layer = new Bitmap(rect.Width, rect.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
+                using (var g = Graphics.FromImage(layer))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.PixelOffsetMode = PixelOffsetMode.Half;
+                    var shape = Rectangle.Inflate(rect, -scale, -scale);
+                    int radius = icon == NavIcon.None ? shape.Height / 2 : 10 * scale;
+                    Color top = dark ? Color.FromArgb(41, 45, 51) : Color.White;
+                    Color bottom = dark ? ink : field;
+                    if (pressed && hover) top = bottom = dark ? Color.Black : sky;
+                    using (var path = Rounded(shape, radius))
+                    {
+                        if (Surface != Color.Transparent || hover)
+                        {
+                            if (!Enabled) top = bottom = Color.FromArgb(124, Color.White);
+                            using (var fill = new LinearGradientBrush(rect, top, bottom, 90f))
+                                g.FillPath(fill, path);
+                        }
+                        if (!dark || focus)
+                        {
+                            Color edge = focus ? accent : Enabled ? Color.FromArgb(166, 177, 191) : Color.LightGray;
+                            using (var rim = new Pen(edge, focus ? 2 * scale : scale))
+                            {
+                                rim.Alignment = PenAlignment.Inset;
+                                g.DrawPath(rim, path);
+                            }
+                        }
+                    }
+                    if (hover && !focus)
+                    {
+                        var spot = new Rectangle((highlight - 68) * scale, 0, 136 * scale, rect.Height);
+                        Color shine = dark ? pearl : accent;
+                        using (var light = new LinearGradientBrush(spot, Color.FromArgb(0, shine), shine, 0f))
+                        using (var inner = Rounded(Rectangle.Inflate(shape, -scale, -scale), radius - scale))
+                        {
+                            light.SetBlendTriangularShape(.5f);
+                            g.IntersectClip(spot);
+                            using (var glint = new Pen(light, scale)) g.DrawPath(glint, inner);
+                        }
+                    }
+                    // Two exact 2:1 reductions average each 4x4 block without bleeding across straight edges.
+                    using (var half = new Bitmap(rect.Width / 2, rect.Height / 2, layer.PixelFormat))
+                    {
+                        using (var mid = Graphics.FromImage(half)) Reduce(mid, layer);
+                        var state = target.Save();
+                        try { Reduce(target, half); }
+                        finally { target.Restore(state); }
+                    }
+                }
+            }
+
+            private static void Reduce(Graphics g, Bitmap image)
+            {
+                g.PixelOffsetMode = PixelOffsetMode.Half;
+                g.InterpolationMode = InterpolationMode.Bilinear;
+                g.DrawImage(image, new Rectangle(0, 0, image.Width / 2, image.Height / 2),
+                    0, 0, image.Width, image.Height, GraphicsUnit.Pixel);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                var g = e.Graphics;
+                // A reused paint buffer can contain another button. Restore the entire
+                // background, including the corners and unselected navigation rows.
+                RestoreBackground(this, g);
+
+                bool hover = Enabled && highlight >= 0;
+                bool focus = Focused && ShowFocusCues;
+                if (Surface != Color.Transparent || hover || focus) DrawSurface(g, hover, focus);
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                Color color = Enabled ? ForeColor : muted;
+                const TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter |
+                    TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
+                var bounds = ClientRectangle;
+                if (icon != NavIcon.None)
+                {
+                    DrawIcon(g);
+                    bounds = new Rectangle(46, 0, Width-48, Height);
+                }
+                TextRenderer.DrawText(g, Text, Font, bounds, color,
+                    flags | (icon == NavIcon.None ? TextFormatFlags.HorizontalCenter : TextFormatFlags.Left));
+            }
+        }
+
+        private Button NavButton(Panel rail, string text, NavIcon icon, int y)
+        {
+            return ActionButton(rail, text, 11, y, 150, 37, Color.Transparent, ink, icon);
+        }
+
+        private Button ActionButton(Control panel, string text, int x, int y, int width, int height, Color bg, Color fg,
+            NavIcon icon = NavIcon.None)
+        {
+            var button = new GlassButton(icon) { Text = text, Bounds = new Rectangle(x, y, width, height),
+                Surface = bg, ForeColor = fg };
             panel.Controls.Add(button);
             return button;
         }
 
+        private void ClearSnapshot()
+        {
+            showingSnapshot = false;
+            firstPrice.Text = "—";
+            firstPrice.ForeColor = ink;
+            clock.Text = "--:--";
+            timing.Text = "等待校时";
+            sortStatus.Text = "等待公示";
+            activity.Text = "等待采样";
+            pace.Text = "";
+            stats.Text = "请先核对商品和价格，再开始抢购";
+            for (int i = 0; i < 5; i++)
+            {
+                cells[i,1].ForeColor = ink;
+                for (int j = 1; j < 6; j++) cells[i,j].Text = "—";
+            }
+        }
+
         private void SetRunning(bool running)
         {
+            showingSnapshot = !running;
+            if (!running)
+            {
+                preview.Text = "监测已停止";
+                preview.ForeColor = muted;
+                previewNote.Text = "重新开始后自动更新预览";
+                timing.Text = "监测已停止";
+                sortStatus.Text = "上次监测快照";
+                for (int i = 0; i < 5; i++)
+                {
+                    cells[i,4].Text = cells[i,5].Text = "—";
+                }
+                cells[0,0].Parent.BackColor = Color.Transparent;
+            }
+            start.Visible = !running;
+            pause.Visible = stop.Visible = running;
+            pause.Enabled = running;
+            pause.Text = "暂停";
+            selfCheck.Enabled = !running;
             checkUpdates.Enabled = !running && !checking;
             mode.Enabled = category.Enabled = delay.Enabled = adaptive.Enabled = suggested.Enabled = !running;
             minimum.Enabled = !running && compare.SelectedIndex == 1;
@@ -474,31 +1120,79 @@ namespace YanYun
             refreshKey.Enabled = refreshInterval.Enabled = speed.Enabled = !running;
             start.Enabled = !running;
             stop.Enabled = running;
-            stop.BackColor = running ? Color.FromArgb(125,43,71) : field;
-            stop.ForeColor = running ? Color.White : muted;
+            suggested.Visible = !running;
+            foreach (var pair in lockedValues)
+            {
+                var input = pair.Key;
+                bool applicable = input != idleSeconds || (WindowMode)mode.SelectedIndex == WindowMode.Foreground;
+                input.Visible = !running && applicable;
+                var value = pair.Value;
+                value.Visible = running && applicable;
+                if (running)
+                {
+                    value.Text = input == minimum && compare.SelectedIndex != 1 ? "—" : input.Text;
+                    value.BackColor = input == amount ? sky : field;
+                }
+            }
         }
 
         private Form Dialog(string title, int height)
         {
-            return new Form { Text = title, ClientSize = new Size(508, height), Font = Font, Icon = Icon,
+            var dialog = new Form { Text = title, ClientSize = new Size(508, height), Font = Font, Icon = Icon,
                 StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
                 MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false, AutoScaleMode = AutoScaleMode.None,
-                BackColor = panelColor, ForeColor = ink };
+                BackColor = field, ForeColor = ink };
+            Backdrop(dialog);
+            return dialog;
+        }
+
+        private static string Diagnose(string item)
+        {
+            try
+            {
+                if (item.Length == 0) return "请先填写目标商品名称。";
+                var reader = new Reader(item);
+                if (!reader.OcrReady) return "缺少 Windows 简体中文 OCR 组件。";
+                var window = GameWindow.Find();
+                using (var frame = window.Capture())
+                {
+                    Point point;
+                    Rectangle view;
+                    var step = new MarketNavigation(item).IdentifyLayout(frame, out point, out view);
+                    string result = "简体中文 OCR 可用    截图 " + frame.Width + " × " + frame.Height;
+                    if (step != EntryStep.Ready)
+                        return result + "\r\n未确认「" + item + "」公示页。可打开该页后重新自检。";
+                    using (var panel = frame.Clone(view, frame.PixelFormat))
+                    {
+                        Reading row = reader.PublicRow(panel);
+                        return result + "\r\n已确认「" + item + "」公示页\r\n首行价格 " +
+                            (row.Price.HasValue ? row.Price.Value.ToString("0.0") + " 万" : "未读清") +
+                            "    倒计时 " + (String.IsNullOrEmpty(row.Clock) ? "未读清" : row.Clock);
+                    }
+                }
+            }
+            catch (Exception ex) { return "自检提示    " + ex.Message; }
         }
 
         private void ShowStartupNotice()
         {
-            using (var dialog = Dialog("燕云抢购助手 · 启动提醒", 264))
+            using (var dialog = Dialog("燕云抢购助手 · 环境自检", 367))
             using (var identity = WindowsIdentity.GetCurrent())
             {
                 bool admin = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
                 Bold(Caption(dialog, admin ? "管理员权限已启用" : "请以管理员身份运行", 24, 15, 460, 35,
-                    20, admin ? Color.LightGreen : Color.Gold));
+                    20, admin ? accent : gold));
                 Caption(dialog, admin ? "当前已获得管理员权限，无需重新打开。" :
                     "若游戏截图失败，请退出助手，右键 YanYun.exe，\r\n选择「以管理员身份运行」。", 24, 54, 460, 52, 15, ink);
-                Bold(Caption(dialog, "请先收藏目标商品", 24, 116, 460, 34, 20, Color.Gold));
+                Bold(Caption(dialog, "请先收藏目标商品", 24, 116, 460, 34, 20, gold));
                 Caption(dialog, "在游戏交易页点击商品星标，确认已加入「我的关注」。", 24, 153, 460, 34, 15, ink);
-                var ok = ActionButton(dialog, "知道了", 174, 205, 160, 39, blue, Color.White);
+                var result = Caption(dialog, "正在检查游戏截图与文字识别…", 24, 187, 460, 107, 15, ink);
+                string item = Reader.ResolveItem(product.Text);
+                dialog.Shown += async delegate {
+                    string message = await Task.Run(() => Diagnose(item));
+                    if (!dialog.IsDisposed && !dialog.Disposing) result.Text = message;
+                };
+                var ok = ActionButton(dialog, "知道了", 174, 308, 160, 39, ink, Color.White);
                 ok.DialogResult = DialogResult.OK;
                 dialog.AcceptButton = ok;
                 dialog.ShowDialog(this);
@@ -512,13 +1206,13 @@ namespace YanYun
             pendingUpdate = null;
             using (var dialog = Dialog("发现新版本", 325))
             {
-                Bold(Caption(dialog, "燕云抢购助手 " + release.Tag + " 已发布", 20, 10, 465, 40, 19, ice));
+                Bold(Caption(dialog, "燕云抢购助手 " + release.Tag + " 已发布", 20, 10, 465, 40, 19, ink));
                 dialog.Controls.Add(new TextBox { Bounds = new Rectangle(20, 58, 468, 146), ReadOnly = true,
-                    Multiline = true, ScrollBars = ScrollBars.Vertical, BackColor = field, ForeColor = ink,
+                    BorderStyle = BorderStyle.None, Multiline = true, ScrollBars = ScrollBars.Vertical, BackColor = field, ForeColor = ink,
                     Text = String.IsNullOrWhiteSpace(release.Notes) ? "发布者未填写更新说明。" : release.Notes });
                 Caption(dialog, "将下载并校验新版，自动替换并重开助手。监测不会自动启动。", 20, 212, 470, 32, 14, muted);
-                var later = ActionButton(dialog, "稍后提醒", 206, 262, 130, 40, field, ice);
-                var download = ActionButton(dialog, "立即更新", 350, 262, 138, 40, blue, Color.White);
+                var later = ActionButton(dialog, "稍后提醒", 206, 262, 130, 40, field, ink);
+                var download = ActionButton(dialog, "立即更新", 350, 262, 138, 40, ink, Color.White);
                 later.DialogResult = DialogResult.Cancel;
                 download.DialogResult = DialogResult.OK;
                 dialog.CancelButton = later;
@@ -526,7 +1220,7 @@ namespace YanYun
             }
             if (active != null || updating || closing) return;
             updating = true;
-            start.Enabled = checkUpdates.Enabled = false;
+            start.Enabled = selfCheck.Enabled = checkUpdates.Enabled = false;
             checkUpdates.Text = "更新中…";
             stats.Text = "正在下载并校验 " + release.Tag + "，请稍候";
             try
@@ -542,7 +1236,7 @@ namespace YanYun
             {
                 updating = false;
                 if (IsDisposed || Disposing) return;
-                start.Enabled = checkUpdates.Enabled = true;
+                start.Enabled = selfCheck.Enabled = checkUpdates.Enabled = true;
                 checkUpdates.Text = "检查更新";
                 stats.Text = "更新失败，已保留当前版本";
                 string error = ex is TaskCanceledException ? "下载超时，请稍后重试。" : ex.Message;
@@ -553,8 +1247,11 @@ namespace YanYun
 
         private async Task CheckUpdates(bool automatic)
         {
-            if (checking || updating || active != null) return;
+            if (checking || updating || closing || (!automatic && active != null)) return;
+            if (automatic && !preferences.CheckDue(DateTime.UtcNow)) return;
             checking = true;
+            preferences.LastCheckUtc = DateTime.UtcNow.Ticks;
+            SaveSettings();
             checkUpdates.Enabled = false;
             checkUpdates.Text = "检查中…";
             try
@@ -612,6 +1309,7 @@ namespace YanYun
             }
             decimal floor = compare.SelectedIndex == 1 ? minimum.Value : 0;
             if (floor > amount.Value) { stats.Text = "最低价格不能高于最高价格。"; return; }
+            SaveSettings();
             WindowMode selectedMode = (WindowMode)mode.SelectedIndex;
             bool rareFirst = category.SelectedIndex == 1;
             bool forceFront = selectedMode == WindowMode.Foreground;
@@ -623,17 +1321,17 @@ namespace YanYun
             {
                 GameWindow window = GameWindow.Find();
                 MonitorLoop loop = null;
-                connection.Text = UpdateCheck.CurrentTag + "     " + window.Description;
+                connection.Text = ConnectionText(window);
                 window.Mode = selectedMode;
                 bool resume = forceFront && autoReturn.Checked;
                 log.Write(mode.Text + " 静候=" + delay.Value + "秒 自适应=" + adaptive.Checked);
                 if (resume) window.EnableIdleReturn((int)idleSeconds.Value);
                 log.Write(resume ? "自动切回，空闲秒数=" + idleSeconds.Value : "自动切回已关闭");
-                Func<bool> paused = () => loop.StopRequested || window.IdleRemaining() > 0;
+                Func<bool> paused = () => loop.StopRequested || loop.Paused || window.IdleRemaining() > 0;
                 cycle = new Cycle(window.Tap, repeat.Checked, (int)speed.Value, amount.Value,
                     compare.SelectedIndex == 1, (int)refreshInterval.Value, refreshKey.Text[0],
                     () => window.SelectTimeOrder(paused, item), () => window.CancelAfterMiss(paused, item), window.TapWithSpace,
-                    () => window.ClaimDaily(() => loop.StopRequested), (int)delay.Value, floor, adaptive.Checked);
+                    () => window.ClaimDaily(() => loop.StopRequested || loop.Paused), (int)delay.Value, floor, adaptive.Checked);
                 displayCycle = cycle;
                 var session = new MarketSession(window, item, cycle, log.Write,
                     Path.Combine(logDirectory, UpdateCheck.CurrentTag));
@@ -648,13 +1346,14 @@ namespace YanYun
                 period.Text = DateTime.Now.ToString("HH:mm:ss") + "  开始";
                 ShowTotals(cycle, null);
                 SetRunning(true);
+                overview.PerformClick();
                 UpdateBoard(session, cycle);
                 state.Text = forceFront ? "正在切换到燕云" : "正在连接燕云";
                 clock.Text = "--:--";
                 stats.Text = mode.Text + "   ·   " + item + "   ·   正在核对交易页";
                 if (forceFront)
                 {
-                    bool activated = await window.ActivateAsync(Handle, () => loop.StopRequested);
+                    bool activated = await window.ActivateAsync(Handle, () => loop.StopRequested || loop.Paused);
                     if (!loop.StopRequested)
                         log.Write(activated ? "已确认燕云窗口在前台" : "自动切换未完成，等待切回燕云");
                 }

@@ -55,7 +55,8 @@ namespace YanYun
 
             int score = LayoutScore(frame, best);
             var centered = new Rectangle((frame.Width - w) / 2, (frame.Height - h) / 2, w, h);
-            foreach (Rectangle candidate in new[] { centered, new Rectangle(0, 0, w, h) })
+            foreach (Rectangle candidate in new[] { centered, new Rectangle(0, 0, w, h),
+                new Rectangle(frame.Width - w, frame.Height - h, w, h) })
             {
                 if (score == 6) break;
                 using (var panel = frame.Clone(candidate, frame.PixelFormat))

@@ -509,6 +509,7 @@ namespace YanYun
         public const string DefaultItem = "岁华·碧海流辉";
         public readonly string Item;
         private readonly OcrEngine engine = OcrEngine.TryCreateFromLanguage(new Language("zh-Hans-CN"));
+        internal bool OcrReady { get { return engine != null; } }
 
         public Reader(string item = DefaultItem)
         {
@@ -694,6 +695,8 @@ namespace YanYun
                     retry = ReadClock(frame, row, true, true);
                 if (retry != "00:00" && retry != "00:01" && retry != "00:02") value = retry;
             }
+            if (value.Length == 0)
+                value = RecoverClock(frame, row);
             if (value.StartsWith("07:") && HasOneStem(frame, row, 0))
                 return "01" + value.Substring(2);
             // Invalid 7x seconds can be a second slanted 1 (e.g. 07:76 for 01:16).
@@ -704,6 +707,60 @@ namespace YanYun
                 if (Regex.IsMatch(retry, "^0[17][:.,]7[0-9]$")) return "01:1" + retry[4];
             }
             return value;
+        }
+
+        // Read native pixels before resampling. Interpolation mixes the grey
+        // strokes with the moving background, especially on windowed clients.
+        private string RecoverClock(Bitmap frame, int row)
+        {
+            int lit = 0;
+            using (var mask = new Bitmap(100, 48, PixelFormat.Format32bppRgb))
+            {
+                for (int y = 11; y <= 39; y++)
+                    for (int x = 0; x < 87; x++)
+                    {
+                        int px = (int)Math.Round((692 + x) * frame.Width / 2560.0);
+                        int py = (int)Math.Round((402 + row * RowPitch + y) * frame.Height / 1440.0);
+                        Color p = frame.GetPixel(px, py);
+                        if (p.R != p.G || p.R != p.B || Math.Abs(p.R - 178) > 1) continue;
+                        mask.SetPixel(x, y, Color.White);
+                        lit++;
+                    }
+                if (lit < 80) return "";
+                string raw = Text(mask), twice;
+                using (var enlarged = new Bitmap(mask, 200, 96)) twice = Text(enlarged);
+                string a = ParseClock(raw), b = ParseClock(twice);
+                if (a.Length == 0 || a != b)
+                {
+                    string third;
+                    using (var enlarged = new Bitmap(mask, 300, 144)) third = Text(enlarged);
+                    string c = ParseClock(third);
+                    a = c == a || c == b ? c : "";
+                    if (a.Length == 0) a = RecoverEveningHour(raw, twice, third);
+                }
+                // This fallback must never create a trigger or a near-deadline group.
+                return String.CompareOrdinal(a, "00:09") > 0 ? a : "";
+            }
+        }
+
+        // Windows OCR can read 18:25 as 1&25 and 78:25 at different scales.
+        // Require evidence for both digits and matching minutes across the crops.
+        public static string RecoverEveningHour(params string[] samples)
+        {
+            string minutes = null;
+            bool one = false, eight = false;
+            int matches = 0;
+            foreach (string sample in samples)
+            {
+                Match m = Regex.Match(sample, @"^[17][8&][:.,]?([0-5][0-9])$");
+                if (!m.Success) continue;
+                if (minutes != null && minutes != m.Groups[1].Value) return "";
+                minutes = m.Groups[1].Value;
+                one |= sample[0] == '1';
+                eight |= sample[1] == '8';
+                matches++;
+            }
+            return matches >= 2 && one && eight ? "18:" + minutes : "";
         }
 
         private static bool HasOneStem(Bitmap frame, int row, int offset)

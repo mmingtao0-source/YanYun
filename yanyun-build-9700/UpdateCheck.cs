@@ -17,7 +17,7 @@ namespace YanYun
 {
     public static class UpdateCheck
     {
-        public const string Number = "1.3";
+        public const string Number = "1.4";
         public const string CurrentTag = "v" + Number;
         private const string Repository = "mmingtao0-source/YanYun";
         private const string Latest = "https://api.github.com/repos/" + Repository + "/releases/latest";

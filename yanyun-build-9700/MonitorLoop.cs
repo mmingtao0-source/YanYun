@@ -133,6 +133,36 @@ namespace YanYun
             return price.HasValue && price.Value >= minimum && (ceiling ? price.Value <= target : price.Value == target);
         }
 
+        public bool GoodPrice(decimal? price)
+        {
+            return price > 0 && price <= target * 0.95M;
+        }
+
+        // Display only. GroupSchedule still requires two actual trigger frames.
+        public int PreviewCount(Reading rows)
+        {
+            if (rows == null || rows.PublicPrices == null || rows.PublicClocks == null) return 0;
+            int count = 0, first = 0, previous = 0;
+            while (count < 3 && count < rows.PublicPrices.Length && count < rows.PublicClocks.Length)
+            {
+                int minutes = ParseClockMinutes(rows.PublicClocks[count]);
+                if (count == 0) first = minutes;
+                if (minutes < previous || minutes - first > 1 || !Eligible(rows.PublicPrices[count])) break;
+                previous = minutes;
+                count++;
+            }
+            return count;
+        }
+
+        internal void InvalidateSamples()
+        {
+            if (!Buying && !Returning) LeavePublicPage();
+            saleObscured = true;
+            canPressSpace = false;
+            dialogPrice = null;
+            clearSaleFrames = 0;
+        }
+
         // HH:mm only gives a one-minute window. A confirmed minute change
         // narrows it to the first scan showing the lower value.
         private struct MinuteHistory
@@ -194,8 +224,10 @@ namespace YanYun
             int minutes = ParseClockMinutes(frame.Clock);
             if (minutes < 0 || !frame.Price.HasValue) return;
             long due = history[0].Due(minutes, scanned);
+            DateTime latest = DateTime.Now.AddMilliseconds(due - scanned);
             Timing = due < scanned + minutes * 60000L
-                ? "校时预计 " + DateTime.Now.AddMilliseconds(due - scanned).ToString("HH:mm:ss") : "采样校时中";
+                ? "校时预计 " + latest.ToString("HH:mm:ss") : minutes == 0 ? "即将上架" :
+                "预计 " + latest.AddMinutes(-1).ToString("HH:mm") + "–" + latest.ToString("HH:mm");
         }
 
         private long[] GroupSchedule(Reading first, Reading current, long scanned)
@@ -764,6 +796,9 @@ namespace YanYun
 
         public void Stop(string reason = "停止按钮触发") { stopReason = reason; }
         internal bool StopRequested { get { return stopReason != null; } }
+        private int pauseChanges;
+        public bool Paused { get { return (Volatile.Read(ref pauseChanges) & 1) != 0; } }
+        public void TogglePause() { Interlocked.Increment(ref pauseChanges); }
 
         public string EndReason { get; private set; }
 
@@ -848,6 +883,7 @@ namespace YanYun
             bool entered = enterMarket == null;
             int focusAttempts = 0, repairs = 0;
             long nextFocus = 0, unhealthySince = -1;
+            int observedPause = 0;
             string failure = null;
             try
             {
@@ -855,6 +891,21 @@ namespace YanYun
                 while (!StopRequested)
                 {
                     long now = watch.ElapsedMilliseconds;
+                    int changes = Volatile.Read(ref pauseChanges);
+                    if (observedPause != changes)
+                    {
+                        observedPause = changes;
+                        if (pending != null) { pending.GetAwaiter().GetResult(); pending = null; }
+                        cycle.InvalidateSamples();
+                        if (!cycle.Buying && !cycle.Returning) entered = enterMarket == null;
+                        unhealthySince = -1;
+                        nextFrame = nextUpdate = 0;
+                        string message = Paused ? "已手动暂停" : "已恢复，重新核对画面";
+                        Report(message, now);
+                        update(message, "--:--", Stats());
+                        continue;
+                    }
+                    if (Paused) { Thread.Sleep(40); continue; }
                     bool focused = ready();
                     int idle = idleRemaining == null || cycle.Buying || cycle.Returning ? 0 : idleRemaining();
                     if (!focused || (idle > 0 && !cycle.Buying && !cycle.Returning))
@@ -918,6 +969,7 @@ namespace YanYun
                         Reading result = pending.GetAwaiter().GetResult();
                         pending = null;
                         if (stopReason != null) return;
+                        if (observedPause != Volatile.Read(ref pauseChanges)) continue;
                         bool wasBuying = cycle.Buying;
                         cycle.Observe(result, now, scanStarted);
                         // A missing row alone is normal. Only repair lost pages or a stuck sort.
@@ -974,6 +1026,7 @@ namespace YanYun
                         fastTimer = cycle.Buying;
                     }
                     if (stopReason != null) return;
+                    if (observedPause != Volatile.Read(ref pauseChanges)) continue;
                     bool activeBeforeTick = cycle.Buying;
                     int refreshes = cycle.Refreshes, spaces = cycle.Spaces;
                     cycle.Tick(now);
