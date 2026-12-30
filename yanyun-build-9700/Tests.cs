@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.IO;
 using System.Threading;
 using YanYun;
 
@@ -288,6 +289,14 @@ public static class Tests
         var cycle = new Cycle(k => keys += k, false, 8, 9700M, true,
             claimDaily: () => { if (++checks == 1) return false; keys += 'D'; return true; });
         var claim = new Reading { Overlay = MarketOverlay.DailyClaim };
+        var manual = new Cycle(k => keys += k, false, 8, 9700M, true);
+        manual.Observe(claim, 100);
+        Check(keys == "" && manual.Spaces == 0 && manual.Status.Contains("手动"), "manual claim on public page");
+        Trigger(manual, 9500M, 1000);
+        manual.Observe(claim, 1100);
+        manual.Tick(1200);
+        Check(keys == "Q" && manual.Spaces == 0 && manual.Status.Contains("手动"), "no automatic claim or sale keys");
+        keys = "";
         cycle.Observe(Row("00:01", 9344.1M), 100);
         cycle.Observe(claim, 300);
         Check(keys == "", "vanished daily claim cannot send Space");
@@ -933,6 +942,73 @@ public static class Tests
         }
     }
 
+    private static void CheckRunTotals()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        string path = Path.Combine(directory, "statistics.json");
+        string first = Path.Combine(directory, "2026-12-29.log");
+        string second = Path.Combine(directory, "2026-12-30.log");
+        try
+        {
+            var now = new DateTime(2026, 12, 30, 23, 59, 59);
+            Check(RunStatistics.Load(path, now).Frames == 0, "new installation has no history");
+            Directory.CreateDirectory(directory);
+            string line = "2026-12-29 12:13:14.123  停止监测 原因=关闭窗口 | 用时=00:00:03.5000000 | " +
+                "第 2 轮 Q=2 E=1 T=4 空格=20 最近结果=失之交臂 | 成功=1 失之交臂=1 识别帧=80 公示读全=50 跳过帧=5";
+            File.WriteAllLines(second, new[] { "本轮统计 第 2 轮", line.Substring(0, 75),
+                line.Replace("12-29", "12-30").Replace("T=4", "R=7").Replace("关闭窗口", "停止按钮触发") });
+            File.WriteAllText(first, line);
+            var history = RunStatistics.Load(path, now);
+            Check(history.Frames == 160 && history.ReadableRows == 100 && history.SkippedFrames == 10 &&
+                history.Successes == 2 && history.Misses == 2 && history.Rounds == 4 && history.Returns == 2 &&
+                history.Refreshes == 11 && history.Spaces == 40 && history.ElapsedTicks == TimeSpan.FromSeconds(7).Ticks,
+                "import only completed sessions across dates and different refresh keys");
+            Check(history.LastStop == "2026-12-30 12:13:14" && history.LastReason == "停止按钮触发", "latest stop");
+            Check(history.Today.Frames == 80 && history.Today.Refreshes == 7 && history.Today.Rounds == 2,
+                "today includes only current date");
+            File.WriteAllText(path, "{\"Rounds\":8,\"Successes\":2,\"Misses\":3,\"ElapsedTicks\":70000000," +
+                "\"Frames\":200,\"ReadableRows\":100,\"SkippedFrames\":10,\"Returns\":2,\"Refreshes\":11,\"Spaces\":40}");
+            history = RunStatistics.Load(path, now);
+            Check(history.NeedsSave && history.Frames == 200 && history.Today.Frames == 80,
+                "legacy totals preserved even if older logs are incomplete");
+            history.Save(path);
+            var cycle = new Cycle(key => {}, false, 8, 10000M, true);
+            Trigger(cycle, 9500M, 1000);
+            history.Update(cycle, TimeSpan.FromSeconds(2), now, null);
+            history.Update(cycle, TimeSpan.FromSeconds(2), now, null);
+            Check(history.Frames == 200 + cycle.Frames && history.Today.Frames == 80 + cycle.Frames &&
+                history.Rounds == 9 && history.Today.Rounds == 3, "view switches never double count");
+            cycle.Observe(new Reading { Page = MarketPage.OnSale, EmptySale = true }, 2000);
+            cycle.Tick(2000);
+            now = now.AddSeconds(3);
+            history.Update(cycle, TimeSpan.FromSeconds(5), now, "关闭窗口");
+            Check(history.Today.Rounds == 0 && history.Today.Frames == 1 && history.Today.Spaces == 1 &&
+                history.Today.ElapsedTicks == TimeSpan.FromSeconds(2).Ticks &&
+                history.ElapsedTicks == TimeSpan.FromSeconds(12).Ticks, "midnight splits live session and elapsed time");
+            history.Save(path);
+            var restored = RunStatistics.Load(path, now);
+            Check(!restored.NeedsSave && restored.Frames == history.Frames && restored.Today.Frames == 1 &&
+                restored.Rounds == 9 && restored.Today.LastReason == "关闭窗口", "restart skips already imported logs");
+            restored.Update(cycle, TimeSpan.FromSeconds(1), now.AddSeconds(1), "停止按钮触发");
+            restored.Save(path);
+            Check(restored.Rounds == 10 && restored.Today.Rounds == 1, "second session adds to both totals");
+            var tomorrow = RunStatistics.Load(path, now.AddDays(1));
+            Check(tomorrow.Today.Frames == 0 && tomorrow.Today.LastStop == null && tomorrow.Rounds == 10 &&
+                tomorrow.LastReason == "停止按钮触发", "new day resets only daily totals and status");
+            File.WriteAllText(path, "null");
+            bool rejected = false;
+            try { RunStatistics.Load(path, now); } catch (InvalidDataException) { rejected = true; }
+            Check(rejected && File.ReadAllText(path) == "null", "invalid totals are not overwritten");
+        }
+        finally
+        {
+            File.Delete(first);
+            File.Delete(second);
+            File.Delete(path);
+            if (Directory.Exists(directory)) Directory.Delete(directory);
+        }
+    }
+
     private static void CheckLocalFeatures()
     {
         Check(Reader.RecoverEveningHour("1&25", "7&25", "78:25") == "18:25", "confirm 18 across scales");
@@ -953,6 +1029,10 @@ public static class Tests
             s.Amount = 9500.5M;
             s.Save(file);
             var saved = LocalSettings.Load(file);
+            Check(!saved.DisableAutoClaim, "monthly pass claim enabled by default");
+            s.DisableAutoClaim = true;
+            s.Save(file);
+            Check(LocalSettings.Load(file).DisableAutoClaim, "monthly pass opt-out survives restart");
             Check(saved.Item == s.Item && saved.Amount == s.Amount && saved.Mode == 2 &&
                 saved.Adaptive && !saved.CheckDue(now.AddHours(6)), "preferences survive restart");
             s.Space = 0;
@@ -997,6 +1077,7 @@ public static class Tests
     public static void Run()
     {
         CheckLocalFeatures();
+        CheckRunTotals();
         CheckUpdates();
         Check(!GameWindow.UseBackground(WindowMode.Automatic, true), "auto uses foreground for the focused game");
         Check(GameWindow.UseBackground(WindowMode.Automatic, false), "auto switches to background on focus loss");

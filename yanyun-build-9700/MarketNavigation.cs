@@ -224,7 +224,7 @@ namespace YanYun
                 Math.Abs(position.X - current.X) <= 6 && Math.Abs(position.Y - current.Y) <= 6;
         }
 
-        public void Enter(GameWindow game, Func<bool> stopped, Action<string> report)
+        public void Enter(GameWindow game, Func<bool> stopped, Action<string> report, bool claimEnabled)
         {
             EntryStep? previous = null, sent = null;
             int backs = 0, attempts = 0;
@@ -300,7 +300,12 @@ namespace YanYun
                 }
                 if (step == EntryStep.DailyClaim)
                 {
-                    if (!claimed && game.ClaimDaily(stopped))
+                    if (!claimEnabled)
+                    {
+                        report("请手动处理月卡领取弹窗");
+                        scans--;
+                    }
+                    else if (!claimed && game.ClaimDaily(stopped))
                     {
                         claimed = true;
                         report("已按领取，复核交易页");

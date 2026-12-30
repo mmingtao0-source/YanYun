@@ -291,7 +291,8 @@ namespace YanYun
                     dailyClaimSent = true;
                     Spaces++;
                 }
-                Status = dailyClaimSent ? "已按领取，等待恢复交易页" : "复核每日奖励";
+                Status = claimDaily == null ? "请手动处理月卡领取弹窗" :
+                    dailyClaimSent ? "已按领取，等待恢复交易页" : "复核每日奖励";
                 return;
             }
             if (frame.Page != MarketPage.Unknown && frame.Overlay == MarketOverlay.None)

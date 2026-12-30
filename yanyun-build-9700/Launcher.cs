@@ -35,7 +35,7 @@ namespace YanYun
         private readonly Label idleLabel, sortStatus, pace, activity;
         private readonly Label[,] cells = new Label[5,6];
         private readonly Label state, clock, stats, connection;
-        private readonly CheckBox repeat, autoReturn;
+        private readonly CheckBox repeat, autoReturn, autoClaim;
         private readonly StatusOverlay overlay;
         private Cycle displayCycle;
         private readonly NumericUpDown speed, amount, refreshInterval, idleSeconds;
@@ -50,7 +50,13 @@ namespace YanYun
         private bool checking, updating, showingSnapshot;
         private UpdateCheck.Release pendingUpdate;
         private readonly Panel settings, statistics;
-        private readonly Label elapsed, period, keys, reason;
+        private readonly Label elapsed, period, reason, totalsWarning;
+        private readonly Label[] outcomes, presses;
+        private readonly string totalsFile;
+        private readonly StatsRange statsRange;
+        private readonly RunStatistics counts;
+        private readonly bool canSaveTotals;
+        private string sessionStart;
         private readonly Label[] totals = new Label[6];
         private readonly Stopwatch duration = new Stopwatch();
         private readonly RunLog log;
@@ -180,22 +186,23 @@ namespace YanYun
             speed = Number(settings, 722, 186, 120, 1, 1000, 8);
             Caption(settings, "Q 后静候 / 秒", 461, 235, 158, 28, 14, muted);
             delay = Number(settings, 462, 270, 119, 0, 65, 50);
-            adaptive = Toggle(settings, "动态刷新", 596, 267, 118, true);
+            adaptive = Toggle(settings, "动态刷新", 595, 267, 122, true);
             suggested = new LinkLabel { BackColor = Color.Transparent, Text = "设为 1050 ms", Bounds = new Rectangle(717, 268, 124, 30),
                 TextAlign = ContentAlignment.MiddleRight, LinkColor = accent, LinkBehavior = LinkBehavior.HoverUnderline };
             suggested.Click += delegate { refreshInterval.Value = 1050; };
             settings.Controls.Add(suggested);
             repeat = Toggle(settings, "成功后继续监测", 654, 95, 188, false);
-            showStatus = Toggle(settings, "悬浮窗", 24, 319, 104, false);
-            across = Toggle(settings, "跨窗口显示", 141, 319, 134, true);
+            autoClaim = Toggle(settings, "自动领取月卡", 654, 19, 188, true);
+            showStatus = Toggle(settings, "悬浮窗", 24, 319, 110, false);
+            across = Toggle(settings, "跨窗口显示", 141, 319, 138, true);
             var reset = ActionButton(settings, "位置复位", 285, 320, 123, 30, Color.White, ink);
-            autoReturn = Toggle(settings, "空闲", 462, 330, 88, true);
+            autoReturn = Toggle(settings, "空闲", 462, 330, 93, true);
             idleSeconds = Number(settings, 556, 332, 80, 3, 600, 3);
             idleLabel = Caption(settings, "秒后切回燕云", 650, 330, 172, 32, 14, muted);
             Caption(settings, "切换商品后请重新设价。金色价格比上限低至少 5%。", 22, 220, 392, 40, 13, muted);
             Heading(settings, "窗口显示", 263);
             Block(settings, 435, 26, 1, 360, Color.FromArgb(40, ink));
-            Bold(Caption(settings, "监测与按键", 461, 18, 220, 34, 16, ink));
+            Bold(Caption(settings, "监测与按键", 461, 18, 180, 34, 16, ink));
             Caption(settings, "开始监测或正常退出时自动保存设置", 22, 417, 572, 43, 13, muted);
             mode.SelectedIndexChanged += delegate { SetMode(); };
             autoReturn.CheckedChanged += delegate { idleSeconds.Enabled = autoReturn.Checked && active == null; };
@@ -220,8 +227,11 @@ namespace YanYun
             }
             pace = Caption(board, "", 20, 442, 555, 28, 13, muted);
             var records = GlassPanel(198, 69, 870, 487);
-            var recordTitle = Caption(records, "", 21, 13, 372, 42, 17, ink);
+            var recordTitle = Caption(records, "", 21, 13, 285, 42, 17, ink);
             Bold(recordTitle);
+            statsRange = new StatsRange { Bounds = new Rectangle(305, 17, 260, 36), Visible = false };
+            statsRange.Changed += delegate { RefreshStatistics(); };
+            records.Controls.Add(statsRange);
             var today = ActionButton(records, "打开今日日志", 693, 16, 154, 38, Color.White, ink);
             today.Click += delegate {
                 string file = Path.Combine(logDirectory, DateTime.Now.ToString("yyyy-MM-dd") + ".log");
@@ -232,7 +242,7 @@ namespace YanYun
             var live = LogBox(records);
             var history = LogBox(records);
             history.Visible = false;
-            statistics = Block(records, 21, 79, 822, 368, Color.Transparent);
+            statistics = Block(records, 21, 74, 822, 395, Color.Transparent);
             statistics.Visible = false;
             string[] names = { "识别帧数", "公示读全", "跳过帧数" };
             for (int i = 0; i < 3; i++)
@@ -240,19 +250,23 @@ namespace YanYun
                 Caption(statistics, names[i], i*270+3, 0, 96, 42, 17, muted);
                 totals[i+3] = Caption(statistics, "0", i*270+110, 0, 155, 42, 23, ink);
             }
-            period = Caption(statistics, "", 3, 78, 810, 39, 16, muted);
-            keys = Caption(statistics, "按键累计    Q  0    E  0    刷新  0    空格  0", 3, 136, 810, 39, 16, ink);
-            reason = Caption(statistics, "尚未启动", 3, 194, 810, 60, 16, muted);
+            Block(statistics, 4, 60, 812, 1, Color.FromArgb(32, ink));
+            outcomes = StatisticsRow(77, "轮次", "抢购成功", "失之交臂", "运行时长");
+            presses = StatisticsRow(164, "Q 次数", "E 次数", "刷新次数", "空格次数");
+            Block(statistics, 4, 249, 812, 1, Color.FromArgb(32, ink));
+            period = Caption(statistics, "", 3, 260, 810, 38, 15, muted);
+            reason = Caption(statistics, "尚未启动", 3, 299, 810, 55, 15, muted);
+            totalsWarning = Caption(statistics, "", 3, 354, 810, 36, 15, gold);
             Caption(rail, "工作区", 16, 61, 138, 25, 13, muted);
             overview = NavButton(rail, "监测总览", NavIcon.Overview, 97);
             var edit = NavButton(rail, "运行设置", NavIcon.Settings, 138);
-            var liveTab = NavButton(rail, "运行日志", NavIcon.Logs, 179);
-            var historyTab = NavButton(rail, "历史记录", NavIcon.History, 220);
-            var totalsTab = NavButton(rail, "运行统计", NavIcon.Stats, 261);
+            var totalsTab = NavButton(rail, "运行统计", NavIcon.Stats, 179);
+            var liveTab = NavButton(rail, "运行日志", NavIcon.Logs, 220);
+            var historyTab = NavButton(rail, "历史记录", NavIcon.History, 261);
             Block(rail, 17, 319, 138, 1, Color.FromArgb(37, ink));
             Block(rail, 17, 500, 138, 1, Color.FromArgb(37, ink));
             Caption(rail, "工具", 16, 332, 134, 23, 13, muted);
-            var tabs = new[] { overview, edit, liveTab, historyTab, totalsTab };
+            var tabs = new[] { overview, edit, totalsTab, liveTab, historyTab };
             foreach (GlassButton tab in tabs) tab.Click += delegate {
                 foreach (GlassButton other in tabs)
                 {
@@ -267,7 +281,8 @@ namespace YanYun
                 recordTitle.Text = tab.Text;
                 live.Visible = tab == liveTab;
                 history.Visible = tab == historyTab;
-                statistics.Visible = tab == totalsTab;
+                statsRange.Visible = statistics.Visible = tab == totalsTab;
+                if (tab == totalsTab) RefreshStatistics();
                 if (tab == historyTab) LoadHistory(history);
             };
             settings.Visible = records.Visible = false;
@@ -298,7 +313,8 @@ namespace YanYun
             const string hint = "金色表示价格比上限低至少 5%，是否抢购仍按价格条件判断。";
             tips.SetToolTip(firstPrice, hint);
             for (int row = 0; row < 5; row++) tips.SetToolTip(cells[row,1], hint);
-            tips.SetToolTip(start, "连按可能超价、重复购买或封号。识别到月卡领取页会自动领取。");
+            tips.SetToolTip(start, "连按可能超价、重复购买或封号。月卡自动领取可在运行设置中关闭。");
+            tips.SetToolTip(autoClaim, "识别并复核领取页后自动领取。关闭后请手动处理弹窗。");
             tips.SetToolTip(mode, "自动模式跟随燕云窗口焦点切换前后台，不主动切回。允许遮挡，请勿最小化游戏。");
             tips.SetToolTip(delay, "从 Q 开始计时，单条 70 秒，连抢仅首次静候。");
             tips.SetToolTip(product, "选择商品或输入商品全名，切换商品后请重新设置金额。");
@@ -317,6 +333,20 @@ namespace YanYun
             reset.Click += delegate { overlay.ResetPosition(); };
             tips.SetToolTip(reset, "拖动悬浮窗左侧手柄移动，点击此按钮恢复默认位置。");
             log.Write("助手启动 " + UpdateCheck.CurrentTag);
+            totalsFile = Path.Combine(logDirectory, "statistics.json");
+            try
+            {
+                counts = RunStatistics.Load(totalsFile, DateTime.Now);
+                canSaveTotals = true;
+                if (counts.NeedsSave) SaveTotals();
+            }
+            catch (Exception ex)
+            {
+                counts = new RunStatistics();
+                counts.ChangeDay(DateTime.Now);
+                totalsWarning.Text = "历史统计读取失败，已保留原文件，本次仅在窗口中显示。";
+                log.Write(totalsWarning.Text + " " + ex.Message);
+            }
             var overlayTimer = new System.Windows.Forms.Timer { Interval = 100 };
             GameWindow target = null;
             overlayTimer.Tick += delegate
@@ -339,7 +369,10 @@ namespace YanYun
             catch (Exception ex) { stats.Text = "设置读取失败，请核对参数"; log.Write(stats.Text + " " + ex.Message); }
             if (preferences == null) preferences = new LocalSettings();
             else RestoreSettings();
-            updateTimer.Tick += async delegate { await CheckUpdates(true); };
+            updateTimer.Tick += async delegate {
+                if (statistics.Visible) RefreshStatistics();
+                await CheckUpdates(true);
+            };
             Shown += async delegate {
                 ShowStartupNotice();
                 if (!IsDisposed && !Disposing) { updateTimer.Start(); await CheckUpdates(true); }
@@ -356,6 +389,7 @@ namespace YanYun
             FormClosed += delegate
             {
                 updateTimer.Dispose();
+                if (counts.NeedsSave) SaveTotals();
                 SaveSettings();
                 tips.Dispose();
                 overlayTimer.Dispose();
@@ -401,6 +435,7 @@ namespace YanYun
             delay.Value = s.Delay;
             adaptive.Checked = s.Adaptive;
             repeat.Checked = s.Repeat;
+            autoClaim.Checked = !s.DisableAutoClaim;
             across.Checked = s.Across;
             showStatus.Checked = s.Overlay;
             autoReturn.Checked = s.Return;
@@ -422,6 +457,7 @@ namespace YanYun
             s.Delay = (int)delay.Value;
             s.Adaptive = adaptive.Checked;
             s.Repeat = repeat.Checked;
+            s.DisableAutoClaim = !autoClaim.Checked;
             s.Across = across.Checked;
             s.Overlay = showStatus.Checked;
             s.Return = autoReturn.Checked;
@@ -630,6 +666,77 @@ namespace YanYun
                 g.Clear(parent == null ? control.BackColor : parent.BackColor);
         }
 
+        private sealed class StatsRange : Control
+        {
+            private readonly Transition slide;
+            public bool All { get; private set; }
+            public event Action Changed;
+
+            public StatsRange()
+            {
+                DoubleBuffered = true;
+                Cursor = Cursors.Hand;
+                TabStop = true;
+                AccessibleName = "统计范围";
+                Text = "今日";
+                slide = new Transition(this);
+            }
+
+            private void SelectRange(bool all)
+            {
+                if (all == All) return;
+                All = all;
+                Text = all ? "全部" : "今日";
+                slide.Move(all);
+                if (Changed != null) Changed();
+            }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                base.OnMouseDown(e);
+                if (e.Button == MouseButtons.Left) { Focus(); SelectRange(e.X >= Width / 2); }
+            }
+
+            protected override bool ProcessCmdKey(ref Message msg, Keys key)
+            {
+                if (key != Keys.Left && key != Keys.Right && key != Keys.Space)
+                    return base.ProcessCmdKey(ref msg, key);
+                SelectRange(key == Keys.Space ? !All : key == Keys.Right);
+                return true;
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                var g = e.Graphics;
+                RestoreBackground(this, g);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                int half = Width / 2;
+                var track = new Rectangle(1, 1, Width - 3, Height - 3);
+                var thumb = new Rectangle(4 + (int)Math.Round((half - 4) * slide.Value), 4, half - 4, Height - 8);
+                using (var outer = Rounded(track, track.Height / 2))
+                using (var inner = Rounded(thumb, thumb.Height / 2))
+                using (var rim = new Pen(Color.FromArgb(30, ink)))
+                using (var fill = new LinearGradientBrush(thumb, Color.FromArgb(57, 75, 96), Color.FromArgb(33, 44, 59), 90f))
+                using (var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                {
+                    g.FillPath(Brushes.WhiteSmoke, outer);
+                    g.DrawPath(rim, outer);
+                    Action<Brush> labels = brush => {
+                        g.DrawString("今日", Font, brush, new RectangleF(0, 0, half, Height), format);
+                        g.DrawString("全部", Font, brush, new RectangleF(half, 0, half, Height), format);
+                    };
+                    labels(Brushes.Black);
+                    g.FillPath(fill, inner);
+                    var state = g.Save();
+                    g.SetClip(inner);
+                    labels(Brushes.White);
+                    g.Restore(state);
+                }
+                if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, Rectangle.Inflate(thumb, -10, -4));
+            }
+        }
+
         private sealed class GlassSwitch : CheckBox
         {
             private readonly Transition slide;
@@ -648,26 +755,30 @@ namespace YanYun
                 RestoreBackground(this, g);
                 if (SystemInformation.HighContrast) { base.OnPaint(e); return; }
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                var track = new Rectangle(5, 7, 40, 18);
-                using (var path = Rounded(track, 9))
-                using (var baseFill = new LinearGradientBrush(track, Color.FromArgb(177, 190, 207), field, 90f))
-                using (var tint = new SolidBrush(Color.FromArgb((int)(slide.Value * (Enabled ? 240 : 120)), ink)))
-                using (var rim = new Pen(Color.FromArgb(78, 45, 64, 86)))
+                var track = new Rectangle(2, 6, 50, 20);
+                using (var path = Rounded(track, 10))
+                using (var baseFill = new LinearGradientBrush(track, Color.FromArgb(202, 212, 224), Color.FromArgb(224, 231, 239), 90f))
+                using (var tint = new SolidBrush(Color.FromArgb((int)(slide.Value * (Enabled ? 238 : 120)), Color.FromArgb(37, 53, 73))))
+                using (var rim = new Pen(Color.FromArgb(38, ink)))
                 {
                     g.FillPath(baseFill, path);
                     g.FillPath(tint, path);
                     g.DrawPath(rim, path);
                 }
-                int x = 14 + (int)Math.Round(22 * slide.Value);
-                DrawLens(g, new Rectangle(x - 11, 3, 22, 26), Checked && Enabled);
-                using (var pen = new Pen(Checked && Enabled ? Color.White : muted, 1.8f))
+                int x = track.X + track.Height / 2 + (int)Math.Round((track.Width - track.Height) * slide.Value);
+                var thumb = new Rectangle(x - 8, 8, 16, 16);
+                using (var shadow = new SolidBrush(Color.FromArgb(35, ink)))
+                    g.FillEllipse(shadow, x - 8, 9, 16, 16);
+                using (var glass = new LinearGradientBrush(thumb, Color.White, field, 90f))
+                    g.FillEllipse(glass, thumb);
+                using (var pen = new Pen(Checked && Enabled ? accent : muted, 1.6f))
                 {
                     pen.StartCap = pen.EndCap = LineCap.Round;
                     pen.LineJoin = LineJoin.Round;
                     if (Checked) g.DrawLines(pen, new[] { new Point(x-4,16), new Point(x-1,19), new Point(x+4,13) });
                     else g.DrawLine(pen, x-3, 16, x+3, 16);
                 }
-                var label = new Rectangle(56, 0, Width - 56, Height);
+                var label = new Rectangle(60, 0, Width - 60, Height);
                 TextRenderer.DrawText(g, Text, Font, label, Enabled ? ForeColor : muted,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
                 if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, label);
@@ -817,6 +928,64 @@ namespace YanYun
             }
         }
 
+        private Label[] StatisticsRow(int y, params string[] titles)
+        {
+            var values = new Label[titles.Length];
+            for (int i = 0; i < titles.Length; i++)
+            {
+                int x = 3 + 205 * i;
+                Caption(statistics, titles[i], x, y, 195, 25, 15, muted);
+                values[i] = Caption(statistics, "0", x, y + 26, 195, 37, 22, ink);
+                values[i].Font = new Font("Segoe UI Semibold", 22, GraphicsUnit.Pixel);
+            }
+            return values;
+        }
+
+        private void SaveTotals()
+        {
+            if (!canSaveTotals) return;
+            try
+            {
+                counts.Save(totalsFile);
+                totalsWarning.Text = "";
+            }
+            catch (Exception ex)
+            {
+                totalsWarning.Text = "累计统计保存失败，退出时将重试。";
+                log.Write(totalsWarning.Text + " " + ex.Message);
+            }
+        }
+
+        private void RefreshStatistics()
+        {
+            if (active == null) counts.ChangeDay(DateTime.Now);
+            else counts.Update(displayCycle, duration.Elapsed, DateTime.Now, null);
+            ShowCumulative(active != null);
+        }
+
+        private void ShowCumulative(bool running)
+        {
+            RunTotals sum = statsRange.All ? counts : counts.Today;
+            totals[3].Text = sum.Frames.ToString();
+            totals[4].Text = sum.ReadableRows.ToString();
+            totals[5].Text = sum.SkippedFrames.ToString();
+            var time = TimeSpan.FromTicks(sum.ElapsedTicks);
+            outcomes[0].Text = presses[0].Text = sum.Rounds.ToString();
+            outcomes[1].Text = sum.Successes.ToString();
+            outcomes[2].Text = sum.Misses.ToString();
+            outcomes[3].Text = String.Format("{0:00}:{1:00}:{2:00}", (long)time.TotalHours, time.Minutes, time.Seconds);
+            presses[1].Text = sum.Returns.ToString();
+            presses[2].Text = sum.Refreshes.ToString();
+            presses[3].Text = sum.Spaces.ToString();
+            string scope = statsRange.All ? "全部" : "今日    " + counts.Day;
+            string lastStop = sum.LastStop;
+            if (!statsRange.All && lastStop != null && lastStop.StartsWith(counts.Day + " "))
+                lastStop = lastStop.Substring(counts.Day.Length + 1);
+            period.Text = scope + (running ? "    ·    本次开始    " + sessionStart :
+                lastStop == null ? "" : "    ·    上次结束    " + lastStop);
+            reason.Text = running ? "监测中" : sum.LastReason == null ? "暂无监测记录" : "停止原因    " + sum.LastReason;
+        }
+
         private void ShowTotals(Cycle cycle, string endReason)
         {
             TimeSpan time = duration.Elapsed;
@@ -824,12 +993,8 @@ namespace YanYun
             totals[0].Text = cycle.Rounds.ToString();
             totals[1].Text = cycle.Successes.ToString();
             totals[2].Text = cycle.Misses.ToString();
-            totals[3].Text = cycle.Frames.ToString();
-            totals[4].Text = cycle.ReadableRows.ToString();
-            totals[5].Text = cycle.SkippedFrames.ToString();
-            keys.Text = String.Format("按键累计    Q  {0}    E  {1}    {2}  {3}    空格  {4}",
-                cycle.Rounds, cycle.Returns, cycle.RefreshKey, cycle.Refreshes, cycle.Spaces);
-            reason.Text = "停止原因    " + (endReason ?? "监测中");
+            counts.Update(cycle, time, DateTime.Now, endReason);
+            if (statistics.Visible) ShowCumulative(endReason == null);
         }
 
         private sealed class GlassLabel : Label
@@ -1112,7 +1277,7 @@ namespace YanYun
             pause.Text = "暂停";
             selfCheck.Enabled = !running;
             checkUpdates.Enabled = !running && !checking;
-            mode.Enabled = category.Enabled = delay.Enabled = adaptive.Enabled = suggested.Enabled = !running;
+            mode.Enabled = category.Enabled = delay.Enabled = adaptive.Enabled = autoClaim.Enabled = suggested.Enabled = !running;
             minimum.Enabled = !running && compare.SelectedIndex == 1;
             product.Enabled = amount.Enabled = compare.Enabled = repeat.Enabled = !running;
             autoReturn.Enabled = !running;
@@ -1328,22 +1493,25 @@ namespace YanYun
                 if (resume) window.EnableIdleReturn((int)idleSeconds.Value);
                 log.Write(resume ? "自动切回，空闲秒数=" + idleSeconds.Value : "自动切回已关闭");
                 Func<bool> paused = () => loop.StopRequested || loop.Paused || window.IdleRemaining() > 0;
+                bool claimEnabled = autoClaim.Checked;
+                Func<bool> claimDaily = null;
+                if (claimEnabled) claimDaily = () => window.ClaimDaily(() => loop.StopRequested || loop.Paused);
                 cycle = new Cycle(window.Tap, repeat.Checked, (int)speed.Value, amount.Value,
                     compare.SelectedIndex == 1, (int)refreshInterval.Value, refreshKey.Text[0],
                     () => window.SelectTimeOrder(paused, item), () => window.CancelAfterMiss(paused, item), window.TapWithSpace,
-                    () => window.ClaimDaily(() => loop.StopRequested || loop.Paused), (int)delay.Value, floor, adaptive.Checked);
+                    claimDaily, (int)delay.Value, floor, adaptive.Checked);
                 displayCycle = cycle;
                 var session = new MarketSession(window, item, cycle, log.Write,
                     Path.Combine(logDirectory, UpdateCheck.CurrentTag));
                 loop = new MonitorLoop(cycle, () => window.Ready, session.Inspect, log.Write,
                     report => {
                         Func<bool> interrupted = () => paused() || !window.Ready;
-                        new MarketNavigation(item, rareFirst).Enter(window, interrupted, report);
+                        new MarketNavigation(item, rareFirst).Enter(window, interrupted, report, claimEnabled);
                         session.VerifySort(interrupted, report);
                     }, window.IdleRemaining, resume ? (Action)window.RestoreAfterIdle : null);
                 active = loop;
                 duration.Restart();
-                period.Text = DateTime.Now.ToString("HH:mm:ss") + "  开始";
+                sessionStart = DateTime.Now.ToString("MM-dd HH:mm:ss");
                 ShowTotals(cycle, null);
                 SetRunning(true);
                 overview.PerformClick();
@@ -1387,8 +1555,8 @@ namespace YanYun
                 duration.Stop();
                 if (active != null)
                 {
-                    period.Text += "    " + DateTime.Now.ToString("HH:mm:ss") + "  结束";
-                    if (active.EndReason != null) ShowTotals(cycle, active.EndReason);
+                    ShowTotals(cycle, active.EndReason ?? "启动失败");
+                    SaveTotals();
                 }
                 active = null;
                 SetRunning(false);
