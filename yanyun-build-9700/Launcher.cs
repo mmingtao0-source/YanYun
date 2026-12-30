@@ -38,7 +38,7 @@ namespace YanYun
         private readonly NumericUpDown speed, amount, refreshInterval, idleSeconds;
         private readonly ComboBox compare, refreshKey, category, product;
         private readonly Button start, stop, checkUpdates;
-        private bool checking;
+        private bool checking, updating;
         private UpdateCheck.Release pendingUpdate;
         private readonly Panel settings, statistics;
         private readonly Label elapsed, period, keys, reason;
@@ -50,8 +50,15 @@ namespace YanYun
         private MonitorLoop active;
 
         [STAThread]
-        public static void Main()
+        public static void Main(string[] args)
         {
+            if (args.Length == 2 && args[0] == "--install-update")
+            {
+                try { UpdateCheck.Install(args[1]); }
+                catch (Exception ex) { MessageBox.Show("未能完成更新，请重新打开助手。\r\n" + ex.Message, "更新失败"); }
+                return;
+            }
+            if (args.Length == 2 && args[0] == "--updated") UpdateCheck.Cleanup(args[1]);
             bool first;
             using (var mutex = new Mutex(true, @"Local\YanYunMarketMonitor", out first))
             {
@@ -249,6 +256,7 @@ namespace YanYun
             stop.Click += delegate { if (active != null) active.Stop(); };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
+                if (updating && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; return; }
                 if (active == null) return;
                 closing = true;
                 e.Cancel = true;
@@ -497,7 +505,7 @@ namespace YanYun
             }
         }
 
-        private void ShowPendingUpdate()
+        private async void ShowPendingUpdate()
         {
             if (pendingUpdate == null || active != null || closing || IsDisposed || Disposing) return;
             var release = pendingUpdate;
@@ -508,21 +516,44 @@ namespace YanYun
                 dialog.Controls.Add(new TextBox { Bounds = new Rectangle(20, 58, 468, 146), ReadOnly = true,
                     Multiline = true, ScrollBars = ScrollBars.Vertical, BackColor = field, ForeColor = ink,
                     Text = String.IsNullOrWhiteSpace(release.Notes) ? "发布者未填写更新说明。" : release.Notes });
-                Caption(dialog, "「立即更新」会打开 GitHub 发布页，请手动下载并替换程序。", 20, 212, 470, 32, 14, muted);
+                Caption(dialog, "将下载并校验新版，自动替换并重开助手。监测不会自动启动。", 20, 212, 470, 32, 14, muted);
                 var later = ActionButton(dialog, "稍后提醒", 206, 262, 130, 40, field, ice);
                 var download = ActionButton(dialog, "立即更新", 350, 262, 138, 40, blue, Color.White);
                 later.DialogResult = DialogResult.Cancel;
                 download.DialogResult = DialogResult.OK;
                 dialog.CancelButton = later;
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
-                try { Process.Start(new ProcessStartInfo(UpdateCheck.ReleasePage(release.Tag)) { UseShellExecute = true }); }
-                catch (Exception ex) { MessageBox.Show(this, ex.Message, "无法打开发布页"); }
+            }
+            if (active != null || updating || closing) return;
+            updating = true;
+            start.Enabled = checkUpdates.Enabled = false;
+            checkUpdates.Text = "更新中…";
+            stats.Text = "正在下载并校验 " + release.Tag + "，请稍候";
+            try
+            {
+                byte[] data = await UpdateCheck.DownloadAsync(release);
+                if (IsDisposed || Disposing) return;
+                UpdateCheck.StartInstaller(release, data);
+                log.Write("新版已校验，退出并更新到 " + release.Tag);
+                updating = false;
+                Close();
+            }
+            catch (Exception ex)
+            {
+                updating = false;
+                if (IsDisposed || Disposing) return;
+                start.Enabled = checkUpdates.Enabled = true;
+                checkUpdates.Text = "检查更新";
+                stats.Text = "更新失败，已保留当前版本";
+                string error = ex is TaskCanceledException ? "下载超时，请稍后重试。" : ex.Message;
+                log.Write("更新失败 " + error);
+                MessageBox.Show(this, error + "\r\n已保留当前版本，可稍后重新检查更新。", "更新失败");
             }
         }
 
         private async Task CheckUpdates(bool automatic)
         {
-            if (checking || active != null) return;
+            if (checking || updating || active != null) return;
             checking = true;
             checkUpdates.Enabled = false;
             checkUpdates.Text = "检查中…";
@@ -552,7 +583,7 @@ namespace YanYun
             finally
             {
                 checking = false;
-                if (!IsDisposed && !Disposing)
+                if (!IsDisposed && !Disposing && !updating)
                 {
                     checkUpdates.Text = "检查更新";
                     checkUpdates.Enabled = active == null;
@@ -572,7 +603,7 @@ namespace YanYun
 
         private async void Start(object sender, EventArgs args)
         {
-            if (active != null) return;
+            if (active != null || updating) return;
             string item = Reader.ResolveItem(product.Text);
             if (item.Length == 0 || amount.Value <= 0M)
             {

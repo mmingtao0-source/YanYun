@@ -160,6 +160,13 @@ namespace YanYun
             var display = new Reading { PublicPrices = (decimal?[])row.PublicPrices.Clone(),
                 PublicClocks = (string[])row.PublicClocks.Clone(), Stock = row.Stock, SampleTime = row.SampleTime };
             bool retry = false;
+            // A price without a clock (or vice versa) can be a transient effect.
+            // Sample again soon, without borrowing a previous frame for decisions.
+            for (int i = 0; i < 5; i++)
+            {
+                bool hasClock = !String.IsNullOrEmpty(row.PublicClocks[i]);
+                if (row.PublicPrices[i].HasValue != hasClock) retry = true;
+            }
             if (previous != null && now - previousAt <= 4500)
             {
                 for (int i = 0; i < 5; i++)

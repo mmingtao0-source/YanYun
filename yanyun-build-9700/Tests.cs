@@ -759,6 +759,18 @@ public static class Tests
             g.DrawString("公示结束后可以进行购买", font, Brushes.White, 161, 287);
             Check(nav.Identify(frame) == EntryStep.Ready, "confirmed target public page needs no input");
             Check(instrument.Identify(frame) != EntryStep.Ready, "wrong item cannot start a custom run");
+            foreach (int top in new[] { 80, 0 })
+            using (var tall = new Bitmap(2560, 1600))
+            {
+                using (var client = Graphics.FromImage(tall)) client.DrawImageUnscaled(frame, 0, top);
+                Point point;
+                Rectangle view;
+                Check(nav.IdentifyLayout(tall, out point, out view) == EntryStep.Ready &&
+                    view == new Rectangle(0, top, 2560, 1440), "16:10 public panel at " + top + " got " + view);
+                Check(instrument.Identify(tall) != EntryStep.Ready, "16:10 still requires the whole item title");
+            }
+            using (var window = new Bitmap(frame, 2560, 1415))
+                Check(nav.Identify(window) == EntryStep.Ready, "windowed 2560x1415 public panel");
             g.FillRectangle(Brushes.Black, 1910, 220, 415, 91);
             Check(nav.Identify(frame) != EntryStep.Ready, "wrong listing cannot start monitoring");
             g.DrawString("八音窍", font, Brushes.White, 1950, 233);
@@ -887,6 +899,29 @@ public static class Tests
         Check(tag == "v1.2", "read release tag");
         Check(UpdateCheck.ReleasePage(tag) == "https://github.com/mmingtao0-source/YanYun/releases/tag/v1.2",
             "only open the configured GitHub release");
+        string assetJson = @"{""tag_name"":""v99.0"",""draft"":false,""prerelease"":false,""assets"":[{
+            ""name"":""YanYun.exe"",""size"":3,""state"":""uploaded"",
+            ""digest"":""sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad""}]}";
+        var asset = UpdateCheck.Installer(UpdateCheck.ReadRelease(assetJson));
+        UpdateCheck.Verify(asset, new byte[] { 97, 98, 99 });
+        Check(asset.Name == "YanYun.exe" && asset.Size == 3, "verified release asset");
+        foreach (var invalid in new[] { assetJson.Replace("YanYun.exe", "other.exe"),
+            assetJson.Replace("sha256:", ""), assetJson.Replace("uploaded", "open"),
+            assetJson.Replace("v99.0", UpdateCheck.CurrentTag), assetJson.Replace("v99.0", "v1.0"),
+            assetJson.Replace(@"size"":3", @"size"":999999999") })
+        {
+            bool rejected = false;
+            try { UpdateCheck.Installer(UpdateCheck.ReadRelease(invalid)); }
+            catch (System.IO.InvalidDataException) { rejected = true; }
+            Check(rejected, "reject untrusted or obsolete update");
+        }
+        foreach (byte[] invalid in new[] { new byte[] { 97, 98 }, new byte[] { 97, 98, 0 } })
+        {
+            bool rejected = false;
+            try { UpdateCheck.Verify(asset, invalid); }
+            catch (System.IO.InvalidDataException) { rejected = true; }
+            Check(rejected, "reject incomplete or corrupted download");
+        }
         foreach (string invalid in new[] { "{}", "invalid", "null", json.Replace("false", "true"),
             json.Replace("prerelease\":false", "prerelease\":true"), json.Replace("v1.2", "v1.2-beta"),
             json.Replace("v1.2", "../other"), json.Replace("v1.2", "v1.99999999999999") })
@@ -1315,6 +1350,38 @@ public static class Tests
                     g.DrawString("万", unit, Brushes.LightGray, 331, 358);
                     Check(reader.PublicRow(frame).Price == Reader.ParsePrice(price + "万"),
                         "double-read price " + price);
+                }
+                g.Clear(Color.FromArgb(7, 17, 23));
+                g.DrawString("1.0", digits, Brushes.LightGray, 238, 358);
+                g.DrawString("亿", unit, Brushes.LightGray, 284, 358);
+                g.DrawString("7.0", priceFont, Brushes.LightGray, 240, 491);
+                g.DrawString("亿", unit, Brushes.LightGray, 286, 491);
+                var amounts = reader.PublicRow(frame);
+                amounts.Order = ListingOrder.Time;
+                reader.FillListings(frame, amounts);
+                Check(amounts.Price == 10000M && amounts.PublicPrices[0] == 10000M,
+                    "italic 1.0 yi on the first row");
+                Check(amounts.PublicPrices[1] == 70000M, "real 7.0 yi must remain above the limit");
+                g.DrawString("购买时优先选取最低价库存", label, Brushes.LightGray, 160, 300);
+                Check(reader.SaleRow(frame).Price == 10000M, "sale and public use the same price checks");
+                g.Clear(Color.FromArgb(7, 17, 23));
+                g.DrawString("公示结束后可以进行购买", label, Brushes.LightGray, 180, 300);
+                g.DrawString("时间排序", label, Brushes.LightGray, 602, 300);
+                for (int i = 0; i < 5; i++)
+                {
+                    g.DrawString("1.0", digits, Brushes.LightGray, 238, 358 + 133 * i);
+                    g.DrawString("亿", unit, Brushes.LightGray, 284, 358 + 133 * i);
+                    g.DrawString("00:10", digits, Brushes.LightGray, 698, 410 + 133 * i);
+                }
+                foreach (int width in new[] { 2560, 2516 })
+                using (var panel = new Bitmap(frame, width, 1415))
+                {
+                    var listing = reader.PublicRow(panel);
+                    Check(listing.Order == ListingOrder.Time && listing.Price == 10000M && listing.Clock == "00:10",
+                        "windowed first row " + width + " " + listing.Order + "/" + listing.Price + "/" + listing.Clock);
+                    reader.FillListings(panel, listing);
+                    Check(Array.TrueForAll(listing.PublicPrices, p => p == 10000M),
+                        "windowed list " + width + " " + String.Join("/", listing.PublicPrices));
                 }
             }
             foreach (string time in new[] { "00:00", "00:02", "00:01", "00:07", "00:11", "00:12", "00:57", "07:20", "07:50", "01:50" })

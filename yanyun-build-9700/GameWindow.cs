@@ -229,7 +229,30 @@ namespace YanYun
             SetForegroundWindow(handle);
         }
 
+        private Size layoutClient;
+        private Rectangle viewport;
+
+        internal void SetLayout(Size client, Rectangle view)
+        {
+            layoutClient = client;
+            viewport = view;
+        }
+
+        private Rectangle View(Size client)
+        {
+            if (viewport.IsEmpty) return new Rectangle(Point.Empty, client);
+            if (layoutClient != client) throw new InvalidOperationException("游戏窗口尺寸已变化，请重新开始监测。");
+            return viewport;
+        }
+
         public Bitmap Capture()
+        {
+            Bitmap frame = CaptureClient();
+            if (viewport.IsEmpty || (layoutClient == frame.Size && viewport.Size == frame.Size)) return frame;
+            using (frame) return frame.Clone(View(frame.Size), frame.PixelFormat);
+        }
+
+        internal Bitmap CaptureClient()
         {
             Rect rect;
             if (!GetClientRect(handle, out rect) || rect.Right < 640 || rect.Bottom < 360 || IsIconic(handle))
@@ -379,7 +402,7 @@ namespace YanYun
             using (var frame = Capture())
             {
                 var reader = new Reader(item);
-                if (frame.Size != area.Size || !reader.IsTarget(frame)) return false;
+                if (frame.Size != View(area.Size).Size || !reader.IsTarget(frame)) return false;
                 var row = reader.PublicRow(frame, returning: true);
                 if (row.Order != from) return false;
                 if (from == ListingOrder.Time && (String.IsNullOrEmpty(row.Clock) ||
@@ -401,13 +424,15 @@ namespace YanYun
 
         private bool MouseInput(Rectangle area, int x, int y, Func<bool> stopped, Func<Bitmap, bool> verify, int wheel)
         {
-            var point = new Point(area.Left + x * area.Width / 2560, area.Top + y * area.Height / 1440);
+            Rectangle view = View(area.Size);
+            var point = new Point(area.Left + view.X + x * view.Width / 2560,
+                area.Top + view.Y + y * view.Height / 1440);
             if (Background)
             {
                 if (stopped() || NavigationBounds() != area) return false;
                 if (verify != null)
                     using (var frame = Capture())
-                        if (frame.Size != area.Size || !verify(frame)) return false;
+                        if (frame.Size != view.Size || !verify(frame)) return false;
                 if (stopped() || NavigationBounds() != area) return false;
                 // Wheel messages use screen coordinates. Button messages use client coordinates.
                 if (wheel != 0) Post(0x20A, wheel << 16, (point.X & 65535) | (point.Y << 16));
@@ -430,7 +455,7 @@ namespace YanYun
                 if (verify != null)
                 {
                     using (var frame = Capture())
-                        if (frame.Size != area.Size || !verify(frame)) return false;
+                        if (frame.Size != view.Size || !verify(frame)) return false;
                 }
                 if (stopped() || !Foreground || VisibleBounds() != area || WindowFromPoint(point) != handle ||
                     !GetCursorPos(out current) || current != point || GetAsyncKeyState(1) < 0) return false;
@@ -665,6 +690,8 @@ namespace YanYun
                 // Gold effects can overwhelm the bright first-row mask. Reuse the lower rows'
                 // neutral-grey pass for display only, never to bypass the trigger digit checks.
                 string retry = ReadClock(frame, row, true);
+                if (retry.Length == 0 && frame.Height == 1440)
+                    retry = ReadClock(frame, row, true, true);
                 if (retry != "00:00" && retry != "00:01" && retry != "00:02") value = retry;
             }
             if (value.StartsWith("07:") && HasOneStem(frame, row, 0))
@@ -701,7 +728,7 @@ namespace YanYun
             return topWidth >= 2 && topWidth <= 7 && stemRows >= 13;
         }
 
-        private string ReadClock(Bitmap frame, int row, bool neutralOnly = false)
+        private string ReadClock(Bitmap frame, int row, bool neutralOnly = false, bool widerGrey = false)
         {
             int offset = row * RowPitch;
             bool firstPass = row == 0 && !neutralOnly;
@@ -725,10 +752,13 @@ namespace YanYun
                         // The game draws solid strokes in neutral grey, even on top of the moving gold effect.
                         bool core = Math.Abs(p.R - 178) <= 4 && Math.Abs(p.R - p.B) <= 2 &&
                             Math.Abs(p.G - p.B) <= 2;
+                        if (neutralOnly && !widerGrey && frame.Height == 1440)
+                            core = Math.Abs(p.R - 178) <= 1 && Math.Abs(p.R - p.B) <= 1 && Math.Abs(p.G - p.B) <= 1;
                         if (core) neutral++;
-                        bool lit = x < 87 && (firstPass
+                        bool lit = x < 87 && y >= 11 && y <= 39 && (firstPass
                             ? p.R > 145 && p.G > 145 && p.B > 145 && Math.Abs(p.R - p.B) < 20
-                            : core);
+                            : core || (frame.Height != 1440 && p.R >= 145 && p.R <= 180 &&
+                                Math.Abs(p.R - p.B) <= 5 && Math.Abs(p.G - p.B) <= 5));
                         digits.SetPixel(x, y, lit ? Color.White : Color.Black);
                         if (lit && x >= 69) width++;
                     }
@@ -738,7 +768,7 @@ namespace YanYun
                 }
                 if (!firstPass)
                 {
-                    if (neutral >= 80)
+                    if (neutral >= 80 || frame.Height != 1440)
                     {
                         string value = ParseClock(Text(digits));
                         if (neutralOnly)
@@ -777,11 +807,15 @@ namespace YanYun
                         value = ParseClock(Text(digits));
                         if (value.Length > 0) return value;
                         using (var twice = new Bitmap(digits, 200, 96))
-                            return ParseClock(Text(twice));
+                            value = ParseClock(Text(twice));
+                        if (value.Length > 0) return value;
                     }
                     if (neutralOnly) return "";
                     string scaled = ParseClock(Region(frame, 680, 398 + offset, 104, 60, 2));
-                    return scaled.Length > 0 ? scaled : ParseClock(Region(frame, 680, 398 + offset, 104, 60, 1));
+                    if (scaled.Length == 0) scaled = ParseClock(Region(frame, 680, 398 + offset, 104, 60, 1));
+                    if (scaled.Length == 0 && frame.Height != 1440)
+                        scaled = ParseClock(Region(frame, 684, 405 + offset, 104, 47, 1));
+                    return scaled;
                 }
                 string clean = ParseClock(Text(digits));
                 using (var large = new Bitmap(digits, 300, 144))
@@ -806,6 +840,8 @@ namespace YanYun
                     // The tighter crop can recover ordinary times obscured by gold effects.
                     // Never let this fallback bypass the trigger digit checks above.
                     string fallback = ParseClock(Region(frame, 692, 402, 90, 48, 2));
+                    if (fallback.Length == 0 && frame.Height != 1440)
+                        fallback = ParseClock(Region(frame, 686, 402, 102, 48, 3));
                     return fallback == "00:00" || fallback == "00:01" || fallback == "00:02" ? "" : fallback;
                 }
             }
@@ -820,17 +856,108 @@ namespace YanYun
             return match.Groups[2].Value == "亿" ? price * 10000 : price;
         }
 
-        private decimal? CheckPrice(Bitmap frame, int offset = 0)
+        // Both OCR scales can report 7,0亿 for the same italic 1. Isolate the
+        // first glyph at the blank column before the decimal, not the currency icon.
+        private static int LeadingDigit(Bitmap frame, int offset)
         {
-            // Keep the currency icon out of the unscaled read. Its edge can turn a 1 into a 7.
-            return ParsePrice(Region(frame, 220, 345 + offset, 200, 68, 1));
+            int[] widths = new int[48], right = new int[48];
+            int left = -1, top = widths.Length, bottom = -1;
+            for (int x = 220; x < 272; x++)
+            {
+                bool ink = false;
+                for (int y = 0; y < widths.Length; y++)
+                {
+                    Color p = frame.GetPixel(x * frame.Width / 2560, (354 + offset + y) * frame.Height / 1440);
+                    if (p.R < 135 || Math.Abs(p.R - p.B) > 24 || Math.Abs(p.G - p.B) > 24) continue;
+                    if (left < 0) left = x;
+                    ink = true;
+                    top = Math.Min(top, y);
+                    bottom = Math.Max(bottom, y);
+                    widths[y]++;
+                    right[y] = x;
+                }
+                if (left >= 0 && !ink) break;
+            }
+            int height = bottom - top + 1;
+            if (height < 16 || height > 26 || top == 0 || bottom == widths.Length - 1) return 0;
+            int cap = 0, stem = 0, peak = 0;
+            for (int y = top; y <= bottom; y++)
+            {
+                if (y < top + 6)
+                {
+                    cap = Math.Max(cap, widths[y]);
+                    peak = Math.Max(peak, right[y]);
+                }
+                else if (widths[y] >= 1 && widths[y] <= 4) stem++;
+            }
+            int slope = peak - right[bottom - 2];
+            if (cap >= 4 && cap <= 8 && peak - left <= 8 && stem >= height - 8 &&
+                slope >= 1 && slope <= 5) return 1;
+            if (cap >= 9 && slope >= 6) return 7;
+            return 0;
         }
 
         private decimal? RowPrice(Bitmap frame, int row)
         {
+            bool conflict;
+            return RowPrice(frame, row, out conflict);
+        }
+
+        private decimal? RowPrice(Bitmap frame, int row, out bool conflict)
+        {
             int offset = row * RowPitch;
-            decimal? price = ParsePrice(Region(frame, 225, 346 + offset, 190, 64, 3));
-            return price.HasValue && price == CheckPrice(frame, offset) ? price : null;
+            bool scaled = frame.Width != 2560 || frame.Height != 1440;
+            string first = Region(frame, 225, 346 + offset, 190, 64, scaled ? 2 : 3);
+            string second = scaled ? Region(frame, 229, 352 + offset, 156, 52, 1) :
+                Region(frame, 220, 345 + offset, 200, 68, 1);
+            // Retry unreadable crops only. A short crop is safe only when we
+            // already saw the unit 亿, never for a long amount ending in 万.
+            if (first.Length > 0 || second.Length > 0)
+            {
+                bool shortAmount = first.EndsWith("亿") || second.EndsWith("亿");
+                if (!ParsePrice(first).HasValue)
+                    first = scaled ? Region(frame, 229, 352 + offset, 156, 52, 2) :
+                        Region(frame, 225, 346 + offset, 190, 64, 2);
+                if (!ParsePrice(second).HasValue)
+                    second = Region(frame, 230, 350 + offset, 153, 53, 1);
+                if (shortAmount || first.EndsWith("亿") || second.EndsWith("亿"))
+                {
+                    if (!ParsePrice(first).HasValue)
+                        first = scaled ? Region(frame, 234, 350 + offset, 100, 60, 2) :
+                            Region(frame, 231, 353 + offset, 105, 51, 3);
+                    if (!ParsePrice(second).HasValue && scaled)
+                        second = Region(frame, 232, 351 + offset, 115, 52, 1);
+                    if (!ParsePrice(second).HasValue)
+                        second = Region(frame, 232, 355 + offset, 102, 47, 1);
+                }
+            }
+            if (Regex.IsMatch(first, @"^[17][.,]\d亿$") && Regex.IsMatch(second, @"^[17][.,]\d亿$") &&
+                first[2] == second[2])
+            {
+                int digit = LeadingDigit(frame, offset);
+                conflict = digit == 0 || (digit == 7 && (first[0] != '7' || second[0] != '7'));
+                return conflict ? null : ParsePrice(digit + first.Substring(1));
+            }
+            decimal? price = ParsePrice(first), check = ParsePrice(second);
+            conflict = price != check;
+            return conflict ? null : price;
+        }
+
+        internal static bool IsPublicCaption(string text)
+        {
+            return text.Contains("公示结束") || (text.Contains("公示") && text.Contains("可以进行购买"));
+        }
+
+        internal string ListCaption(Bitmap frame)
+        {
+            string text = Region(frame, 150, 280, 430, 65, 2);
+            if (IsPublicCaption(text) || text.Contains("优先选取最低价") || text.Contains("选取最低价库存"))
+                return text;
+            text = Region(frame, 145, 280, 445, 70, 1);
+            if (frame.Height != 1440 && !IsPublicCaption(text) &&
+                !text.Contains("优先选取最低价") && !text.Contains("选取最低价库存"))
+                return Region(frame, 150, 280, 430, 65, 3);
+            return text;
         }
 
         public Reading PublicRow(Bitmap frame, bool returning = false)
@@ -843,19 +970,21 @@ namespace YanYun
                 if (layer.Overlay != MarketOverlay.None) return layer;
             }
             else if (IsDailyClaim(frame)) return new Reading { Overlay = MarketOverlay.DailyClaim };
-            string caption = Region(frame, 150, 280, 430, 65, 2);
+            string caption = ListCaption(frame);
             if (caption.Contains("优先选取最低价") || caption.Contains("选取最低价库存"))
                 return SaleRow(frame);
             decimal? price = RowPrice(frame, 0);
             string clock = Clock(frame);
             ListingOrder order = ListingOrder.Unknown;
-            if (caption.Contains("公示结束") || (caption.Contains("公示") && caption.Contains("可以进行购买")))
+            if (IsPublicCaption(caption))
             {
                 string sort = Region(frame, 600, 295, 129, 44, 1);
                 if (sort != "时间排序" && sort != "价格排序")
                     sort = Region(frame, 591, 280, 139, 73, 1);
                 if (sort != "时间排序" && sort != "价格排序")
                     sort = Region(frame, 590, 295, 139, 44, 2);
+                if (sort != "时间排序" && sort != "价格排序")
+                    sort = Region(frame, 590, 290, 140, 55, 3);
                 if (sort == "时间排序") order = ListingOrder.Time;
                 if (sort == "价格排序") order = ListingOrder.Price;
             }
@@ -905,13 +1034,6 @@ namespace YanYun
             for (int i = 0; i < 5; i++)
             {
                 prices[i] = i == 0 ? row.Price : RowPrice(frame, i);
-                if ((i > 0 || row.Order == ListingOrder.Price) && !prices[i].HasValue)
-                {
-                    int offset = RowPitch * i;
-                    decimal? retry = ParsePrice(Region(frame, 230, 350 + offset, 153, 53, 1));
-                    if (retry.HasValue && retry == ParsePrice(Region(frame, 225, 346 + offset, 190, 64, 2)))
-                        prices[i] = retry;
-                }
                 clocks[i] = i == 0 ? row.Clock :
                     row.PublicClocks != null && i < row.PublicClocks.Length ? row.PublicClocks[i] : Clock(frame, i);
                 if (!prices[i].HasValue && String.IsNullOrEmpty(clocks[i])) continue;
@@ -936,12 +1058,12 @@ namespace YanYun
             if (reading.Overlay == MarketOverlay.Waiting && String.IsNullOrEmpty(reading.Result))
                 return reading;
 
-            string caption = Region(frame, 150, 280, 430, 65, 2);
+            string caption = ListCaption(frame);
             if (!caption.Contains("优先选取最低价") && !caption.Contains("选取最低价库存"))
                 return new Reading { Overlay = reading.Overlay, UnconfirmedResult = reading.Result,
                     Diagnostic = "未读到在售页标题" };
-            decimal? price = ParsePrice(Region(frame, 225, 346, 190, 64, 3));
-            decimal? check = CheckPrice(frame);
+            bool conflict;
+            decimal? price = RowPrice(frame, 0, out conflict);
             if (readOutcome)
             {
                 string notice = Region(frame, 890, 215, 780, 125, 1);
@@ -949,13 +1071,13 @@ namespace YanYun
                     (notice.Contains("手速") && notice.Contains("稍候再试"));
             }
             reading.Page = MarketPage.OnSale;
-            reading.Price = price == check ? price : null;
-            if (readOutcome && !price.HasValue && !check.HasValue)
+            reading.Price = price;
+            if (readOutcome && !price.HasValue && !conflict)
                 reading.EmptySale = Region(frame, 330, 740, 270, 110, 2).Contains("暂无售价");
-            if (price != check)
+            if (conflict)
             {
                 reading.PriceConflict = true;
-                reading.Diagnostic = "两次读价不一致";
+                reading.Diagnostic = "两次读价不一致或数字笔画不清";
             }
             return reading;
         }

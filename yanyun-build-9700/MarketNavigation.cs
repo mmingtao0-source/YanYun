@@ -37,7 +37,50 @@ namespace YanYun
         public EntryStep Identify(Bitmap frame)
         {
             Point unused;
-            return Identify(frame, out unused);
+            Rectangle view;
+            return IdentifyLayout(frame, out unused, out view);
+        }
+
+        // Some clients stretch the UI, others keep a 16:9 panel centred or
+        // anchored to the upper left. Require the same page checks in every view.
+        public EntryStep IdentifyLayout(Bitmap frame, out Point position, out Rectangle view)
+        {
+            view = new Rectangle(Point.Empty, frame.Size);
+            int w = Math.Min(frame.Width, (frame.Height * 16 + 4) / 9);
+            int h = Math.Min(frame.Height, (frame.Width * 9 + 8) / 16);
+            EntryStep best = Identify(frame, out position);
+            if (frame.Width - w < 3 && frame.Height - h < 3) return best;
+            if (best != EntryStep.Back && best != EntryStep.Unclear &&
+                best != EntryStep.PublicTab && best != EntryStep.Ready) return best;
+
+            int score = LayoutScore(frame, best);
+            var centered = new Rectangle((frame.Width - w) / 2, (frame.Height - h) / 2, w, h);
+            foreach (Rectangle candidate in new[] { centered, new Rectangle(0, 0, w, h) })
+            {
+                if (score == 6) break;
+                using (var panel = frame.Clone(candidate, frame.PixelFormat))
+                {
+                    Point point;
+                    EntryStep step = Identify(panel, out point);
+                    int quality = LayoutScore(panel, step);
+                    if (quality <= score) continue;
+                    best = step;
+                    score = quality;
+                    position = point;
+                    view = candidate;
+                }
+            }
+            return best;
+        }
+
+        private int LayoutScore(Bitmap frame, EntryStep step)
+        {
+            if (step == EntryStep.Back) return 0;
+            if (step == EntryStep.Unclear) return 1;
+            if (step != EntryStep.Ready) return 2;
+            Reading row = reader.PublicRow(frame);
+            return 3 + (row.Order != ListingOrder.Unknown ? 1 : 0) +
+                (row.Price.HasValue ? 1 : 0) + (!String.IsNullOrEmpty(row.Clock) ? 1 : 0);
         }
 
         // Hover can color the text before a click. Require the active tab's underline.
@@ -102,13 +145,15 @@ namespace YanYun
                     ? EntryStep.OpenListings : EntryStep.Unclear;
             }
             string tabs = reader.Region(frame, 232, 185, 510, 85, 2);
+            if (target && (!tabs.Contains("公示") || !tabs.Contains("历史成交")))
+                tabs = reader.Region(frame, 215, 178, 550, 100, 1);
             if (tabs.Contains("公示") && tabs.Contains("历史成交"))
             {
                 if (!target) return EntryStep.Back;
                 if (!Selected(frame, 405, 210, 98)) return EntryStep.PublicTab;
                 // Hovering the tab also turns it gold. The list caption identifies the actual page.
-                string caption = reader.Region(frame, 150, 280, 430, 65, 2);
-                if (caption.Contains("公示结束")) return EntryStep.Ready;
+                string caption = reader.ListCaption(frame);
+                if (Reader.IsPublicCaption(caption)) return EntryStep.Ready;
                 if (caption.Contains("优先选取最低价") || caption.Contains("选取最低价库存"))
                     return EntryStep.PublicTab;
                 return EntryStep.Unclear;
@@ -136,12 +181,12 @@ namespace YanYun
         }
 
         // Sample the cards below the animated banner. Ignore small changes such as a hover border.
-        private static int[] GridSample(Bitmap frame)
+        private static int[] GridSample(Bitmap frame, Rectangle view)
         {
             var pixels = new int[200];
             for (int i = 0; i < pixels.Length; i++)
-                pixels[i] = frame.GetPixel((410 + i % 20 * 100) * frame.Width / 2560,
-                    (680 + i / 20 * 60) * frame.Height / 1440).G;
+                pixels[i] = frame.GetPixel(view.Left + (410 + i % 20 * 100) * view.Width / 2560,
+                    view.Top + (680 + i / 20 * 60) * view.Height / 1440).G;
             return pixels;
         }
 
@@ -186,6 +231,7 @@ namespace YanYun
             bool up = true;
             int[] lastGrid = null;
             Point previousPosition = Point.Empty;
+            Rectangle previousView = Rectangle.Empty;
             var sinceClick = Stopwatch.StartNew();
             bool opened = false, claimed = false;
             int scans = 0;
@@ -197,23 +243,31 @@ namespace YanYun
                 EntryStep step;
                 Point position;
                 int[] grid = null;
-                using (var frame = game.Capture())
+                Rectangle view;
+                using (var frame = game.CaptureClient())
                 {
                     if (frame.Size != area.Size) throw new InvalidOperationException("游戏窗口尺寸已变化。");
-                    step = Identify(frame, out position);
-                    if (step == EntryStep.SearchGrid || step == EntryStep.RareGrid) grid = GridSample(frame);
+                    step = IdentifyLayout(frame, out position, out view);
+                    if (step == EntryStep.SearchGrid || step == EntryStep.RareGrid)
+                        grid = GridSample(frame, view);
                 }
                 if (stopped()) return;
                 if (game.NavigationBounds() != area) throw new InvalidOperationException("游戏已切出或移动，停止导航。");
-                if (previous != step || step == EntryStep.Unclear ||
+                if (previous != step || previousView != view || step == EntryStep.Unclear ||
                     Math.Abs(previousPosition.X - position.X) > 6 || Math.Abs(previousPosition.Y - position.Y) > 6)
                 {
                     previous = step;
+                    previousView = view;
                     previousPosition = position;
                     Thread.Sleep(160);
                     continue;
                 }
-                if (step == EntryStep.Ready) { report("已确认" + reader.Item + "公示页"); return; }
+                game.SetLayout(area.Size, view);
+                if (step == EntryStep.Ready)
+                {
+                    report("已确认" + reader.Item + "公示页 识别区域=" + view);
+                    return;
+                }
                 if (step == EntryStep.RareTab || step == EntryStep.RareGrid ||
                     (step == EntryStep.Back && (sent == EntryStep.Favorites || sent == EntryStep.SelectItem)))
                     seekRare = true;
@@ -234,7 +288,7 @@ namespace YanYun
                     }
                     report((seekRare ? "珍品外观 " : "外观推荐 ") + (up ? "向上找 " : "向下找 ") +
                         reader.Item + " " + (scrolls + 1));
-                    if (game.ScrollMarket(area, up, stopped, frame => Identify(frame) == step))
+                    if (game.ScrollMarket(area, up, stopped, frame => StillAt(frame, step, Point.Empty)))
                     {
                         scans--;
                         scrolls++;
