@@ -91,14 +91,15 @@ namespace YanYun
             else
             {
                 Label = "公示";
-                Value = live ? cycle.Clock : "--:--";
+                Value = live ? cycle.DisplayClock : "--:--";
                 if (live)
                 {
                     bool eligible = cycle.Eligible(cycle.Price);
                     bool soon = eligible && (cycle.Clock == "00:00" || (calibrated && left <= 10000));
                     Expand = soon;
                     Header = (cycle.Price.HasValue ? cycle.Price.Value.ToString("0.#") + " 万" : "价格待确认") +
-                        "  " + (calibrated ? seconds + "后上架" : "公示 " + cycle.Clock + " 时/分");
+                        "  " + (cycle.DisplayClock != cycle.Clock ? cycle.DisplayClock + " 复核中" :
+                            calibrated ? seconds + "后上架" : "公示 " + cycle.Clock + " 时/分");
                     Detail = (Count > 1 ? "预计连抢 " + Count + " 条" : state) + "  最近 " + cycle.LastResult;
                 }
             }
@@ -546,8 +547,10 @@ namespace YanYun
                     ? null : v.Rows.PublicPrices[i];
                 string clock = v.Rows == null || v.Rows.PublicClocks == null || v.Rows.PublicClocks.Length <= i
                     ? null : v.Rows.PublicClocks[i];
+                string held = v.Rows == null || v.Rows.HeldClocks == null ? null : v.Rows.HeldClocks[i];
+                if (held != null) clock = held;
                 Color color = current ? Color.White : i < v.Count ? ink : muted;
-                string label = "0" + (i + 1) + (current ? "   当前" : i >= v.Count ? "   未选" : "");
+                string label = "0" + (i + 1) + (held != null ? "   复核" : current ? "   当前" : i >= v.Count ? "   未选" : "");
                 TextLine(g, label, new Rectangle(22, y, 85, 25), 15, color, current);
                 TextLine(g, price.HasValue ? price.Value.ToString("0.#") : "—", new Rectangle(105, y, 85, 25),
                     16, color, current, StringAlignment.Far);

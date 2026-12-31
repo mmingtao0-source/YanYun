@@ -60,6 +60,8 @@ namespace YanYun
         private bool refreshAfterReturn;
         private Reading previousEligible;
         private readonly MinuteHistory[] history = new MinuteHistory[3];
+        private readonly RowClock[] clocks = new RowClock[5];
+        internal Action<Reading> PublishListings;
         private decimal? historyPrice;
         private long[] groupDue;
         private int groupIndex, clearSaleFrames;
@@ -219,14 +221,74 @@ namespace YanYun
         private void ClearHistory()
         {
             Array.Clear(history, 0, history.Length);
+            Array.Clear(clocks, 0, clocks.Length);
             historyPrice = null;
+        }
+
+        // Compare with the last accepted sample, never the last OCR attempt.
+        private struct RowClock
+        {
+            private string accepted, candidate;
+            private decimal? candidatePrice;
+            private bool hasPriceSample;
+            private int repeats;
+            private long lastAccepted, lastCandidate;
+
+            public void Interrupt() { repeats = 0; }
+
+            public string Review(string value, decimal? price, bool scannedPrice, long scanned, out bool replaced)
+            {
+                replaced = false;
+                int minutes = ParseClockMinutes(value);
+                if (minutes < 0) { Interrupt(); return null; }
+                int drop = ParseClockMinutes(accepted) - minutes;
+                if (accepted != null && (drop < 0 || drop > 1 + (scanned - lastAccepted) / 60000))
+                {
+                    // Clock-only scans omit lower-row prices. Keep the last known
+                    // candidate price so a real price change still breaks the run.
+                    if (candidate != value || scanned - lastCandidate > 4500 ||
+                        (scannedPrice && hasPriceSample && candidatePrice != price))
+                        repeats = 0;
+                    candidate = value;
+                    if (repeats == 0) hasPriceSample = false;
+                    if (scannedPrice) { candidatePrice = price; hasPriceSample = true; }
+                    lastCandidate = scanned;
+                    if (++repeats < 3) return accepted;
+                    replaced = true;
+                }
+                accepted = value;
+                lastAccepted = scanned;
+                repeats = 0;
+                return null;
+            }
+        }
+
+        internal Reading ReviewClocks(Reading frame, long scanned)
+        {
+            Reading reviewed = frame;
+            int count = Math.Min(clocks.Length, frame.PublicClocks == null ? 1 : frame.PublicClocks.Length);
+            for (int i = 0; i < Math.Max(3, count); i++)
+            {
+                string value = i == 0 ? frame.Clock : i < count ? frame.PublicClocks[i] : null;
+                bool scannedPrice = i == 0 || (frame.PublicPrices != null && i < frame.PublicPrices.Length);
+                decimal? price = i == 0 ? frame.Price : scannedPrice ? frame.PublicPrices[i] : null;
+                bool replaced;
+                string held = clocks[i].Review(value, price, scannedPrice, scanned, out replaced);
+                if (replaced && i < history.Length) history[i] = new MinuteHistory();
+                if (held == null) continue;
+                if (reviewed == frame) reviewed = frame.CopyForClockReview();
+                reviewed.HeldClocks[i] = held;
+                if (i == 0) reviewed.Clock = "";
+                if (frame.PublicClocks != null && i < count) reviewed.PublicClocks[i] = "";
+            }
+            return reviewed;
         }
 
         private void TrackClocks(Reading frame, long scanned)
         {
             if (frame.Price.HasValue && historyPrice != frame.Price)
             {
-                ClearHistory();
+                Array.Clear(history, 0, history.Length);
                 historyPrice = frame.Price;
             }
             Timing = null;
@@ -303,6 +365,7 @@ namespace YanYun
                 sawWaiting = true;
             if (frame.Overlay == MarketOverlay.DailyClaim)
             {
+                for (int i = 0; i < clocks.Length; i++) clocks[i].Interrupt();
                 lastDisplayClock = null;
                 DisplayClock = "--:--";
                 ResetCountdown();
@@ -481,6 +544,7 @@ namespace YanYun
                 bool orderConfirmed = priceOrder && priceOrderSeen;
                 Timing = null;
                 if (priceOrder) ClearHistory();
+                else for (int i = 0; i < clocks.Length; i++) clocks[i].Interrupt();
                 ResetCountdown();
                 priceOrderSeen = priceOrder;
                 FirstRow = null;
@@ -509,6 +573,8 @@ namespace YanYun
                 return;
             }
             priceOrderSeen = false;
+            frame = ReviewClocks(frame, scanStarted ?? now);
+            if (PublishListings != null) PublishListings(frame);
             TrackClocks(frame, scanStarted ?? now);
             if (now - lastReading > 2500 || Price != frame.Price) ResetCountdown();
             lastReading = now;
@@ -524,6 +590,11 @@ namespace YanYun
                 lastDisplayPrice = Price;
                 displayUntil = now + 1500;
             }
+            else if (frame.HeldClocks != null && frame.HeldClocks[0] != null)
+            {
+                DisplayClock = frame.HeldClocks[0];
+                Timing = "倒计时跳变 · 复核中";
+            }
             else if (lastDisplayClock != null)
             {
                 DisplayClock = lastDisplayClock;
@@ -535,7 +606,8 @@ namespace YanYun
             {
                 ResetCountdown();
                 if (Clock != "--:--" && Price.HasValue) lastRoundPrice = null;
-                Status = Clock == "--:--" ? "等待公示首行" : "等待低于 00:02";
+                Status = frame.HeldClocks != null && frame.HeldClocks[0] != null ? "复核首行倒计时" :
+                    Clock == "--:--" ? "等待公示首行" : "等待低于 00:02";
                 return;
             }
             if (!Eligible(Price))

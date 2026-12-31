@@ -23,6 +23,8 @@ public static class Tests
 
     private static void Trigger(Cycle cycle, decimal price, long end)
     {
+        // A new listing may jump away from the previous round's stale clock.
+        cycle.Observe(Row("00:02", price), end - 800);
         cycle.Observe(Row("00:02", price), end - 600);
         cycle.Observe(Row("00:02", price), end - 400);
         cycle.Observe(Row("00:01", price), end - 200);
@@ -48,6 +50,11 @@ public static class Tests
         cycle.Observe(rows, 100);
         view.Update(cycle, rows, cycle.Status, true, false, 100);
         Check(view.Count == 3 && view.Value == "00:08" && !view.Expand, "eight minutes is not eight seconds");
+        cycle.Observe(Row("00:00", 9072M), 150);
+        view.Update(cycle, null, cycle.Status, true, false, 150);
+        Check(!view.Expand && view.Value == "00:08" && view.Header.Contains("复核中") && keys == "",
+            "a jumping zero keeps the last display without an alert");
+        cycle = new Cycle(k => keys += k, false, 8, 10000M, true);
         cycle.Observe(Row("00:00", 10001M), 200);
         view.Update(cycle, rows, cycle.Status, true, false, 200);
         Check(!view.Expand && keys == "", "out of range never opens an imminent alert");
@@ -440,8 +447,9 @@ public static class Tests
         int frame = 0;
         var loop = new MonitorLoop(cycle, () => true, buying => {
             frame++;
-            if (frame <= 5)
+            if (frame <= 3)
                 return PublicThree("00:18", frame % 2 == 0 ? "" : "00:20", "00:30");
+            // Three matching samples replace the old clock, then confirm the trigger.
             if (frame <= 7) return Row("00:01", 9303.6M);
             if (!buying || frame > 18) throw new Exception("unexpected diagnostic run state");
             if (frame == 8) return new Reading { Page = MarketPage.OnSale, EmptySale = true };
@@ -634,6 +642,9 @@ public static class Tests
         cycle.Observe(Row("00:01", 9344.1M), 72400);
         Check(keys == "QT  ET" && cycle.Rounds == 1, "refresh public and reject stale last second");
         cycle.Observe(Row("00:09", 9344.1M), 72600);
+        Check(cycle.DisplayClock == "00:01" && !cycle.Locked, "review new clock after stale first row");
+        cycle.Observe(Row("00:09", 9344.1M), 72800);
+        cycle.Observe(Row("00:09", 9344.1M), 73000);
         Check(cycle.Clock == "00:09", "read countdown after auto recovery");
         Trigger(cycle, 9344.1M, 75000);
         Check(cycle.Rounds == 2 && cycle.Buying && keys.EndsWith("ETQ"), "resume monitoring after timeout");
@@ -968,6 +979,86 @@ public static class Tests
         cycle.Observe(Row("00:01", 9600M), 700);
         cycle.Observe(Row("00:01", 9600M), 900);
         Check(keys == "R" && !cycle.Buying, "configured refresh key once, require two fresh eligible rows");
+    }
+
+    private static void CheckClockReview()
+    {
+        string keys = "";
+        var cycle = new Cycle(k => keys += k, false, 8, 10000M, true);
+        cycle.Observe(Row("01:33", 9500M), 0);
+        int now = 0;
+        foreach (string jump in new[] { "07:33", "01:03", "00:00", "00:00" })
+        {
+            cycle.Observe(Row(jump, 9500M), now += 500);
+            Check(cycle.Clock == "--:--" && cycle.DisplayClock == "01:33" && !cycle.Locked &&
+                cycle.Timing.Contains("复核") && keys == "", "discard jump " + jump);
+        }
+        cycle.Observe(Row("01:32", 9500M), 2500);
+        Check(cycle.Clock == "01:32" && cycle.DisplayClock == "01:32", "normal minute change resumes immediately");
+        cycle.Observe(Row("01:30", 9500M), 63000);
+        Check(cycle.Clock == "01:30", "allow elapsed time plus minute rounding");
+        cycle.Observe(Row("00:01", 9500M), 63500);
+        cycle.Observe(Row("00:01", 9500M), 64000);
+        cycle.Observe(Row("", 9500M), 64500);
+        cycle.Observe(Row("00:01", 9500M), 65000);
+        cycle.Observe(Row("00:01", 9500M), 65500);
+        Check(!cycle.Locked && cycle.DisplayClock == "01:30", "missing clock breaks replacement streak");
+        cycle.Observe(Row("00:01", 9600M), 66000);
+        cycle.Observe(Row("00:01", 9600M), 66500);
+        Check(!cycle.Locked && cycle.DisplayClock == "01:30", "changed price breaks replacement streak");
+        cycle.Observe(Row("00:01", 9600M), 67000);
+        Check(cycle.Locked && cycle.Clock == "00:01" && keys == "", "replacement starts fresh trigger confirmation");
+        cycle.Observe(Row("00:01", 9600M), 67500);
+        Check(keys == "Q", "new listing can trigger after confirmation");
+
+        // Drive the real session publication path with synthetic full and quick scans.
+        cycle = new Cycle(k => { throw new Exception("unexpected key during review"); }, false, 8, 10000M, true);
+        var type = typeof(Cycle).Assembly.GetType("YanYun.MarketSession", true);
+        var session = Activator.CreateInstance(type, new object[] { null, Reader.DefaultItem, cycle, null, null });
+        Func<Reading> published = () => (Reading)type.GetField("Listings").GetValue(session);
+        var heldField = typeof(Reading).GetField("HeldClocks",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        var full = Row("01:33", 9624.4M);
+        full.PublicPrices = new decimal?[] { full.Price, full.Price, full.Price, full.Price, full.Price };
+        full.Stock = new int?[5];
+        full.PublicClocks = new[] { "01:33", "01:34", "01:35", "01:36", "01:37" };
+        cycle.Observe(full, 0);
+        var quick = PublicThree("00:00", "01:33", "00:01");
+        cycle.Observe(quick, 500);
+        var listed = published();
+        var held = (string[])heldField.GetValue(listed);
+        Check(held[0] == "01:33" && held[2] == "01:35" && held[3] == "01:36" && held[4] == "01:37" &&
+            listed.PublicClocks[1] == "01:33" && cycle.PreviewCount(listed) == 0, "review quick scan independently");
+        Check(quick.Clock == "00:00" && quick.PublicClocks[2] == "00:01", "preserve raw OCR for diagnostics");
+        full.PublicClocks = new[] { "01:33", "01:33", "01:35", "07:36", "00:00" };
+        cycle.Observe(full, 1000);
+        listed = published();
+        held = (string[])heldField.GetValue(listed);
+        Check(held[3] == "01:36" && held[4] == "01:37" && listed.PublicClocks[3] == "" &&
+            listed.PublicClocks[4] == "" && cycle.PreviewCount(listed) == 2, "review lower rows independently");
+        var partial = PublicThree("01:33", "02:34", "01:35");
+        partial.PublicPrices = null;
+        cycle.Observe(partial, 1500);
+        full.PublicClocks[1] = "02:34";
+        cycle.Observe(full, 2000);
+        cycle.Observe(partial, 2500);
+        cycle.Observe(full, 3000);
+        Check(published().PublicClocks[1] == "02:34" && published().PublicClocks[3] == "07:36" &&
+            published().PublicClocks[4] == "00:00", "clock-only scans preserve full-scan review progress");
+
+        foreach (int bad in new[] { 1, 2 })
+        {
+            keys = "";
+            cycle = new Cycle(k => keys += k, false, 8, 10000M, true);
+            cycle.Observe(PublicThree("00:02", bad == 1 ? "00:09" : "00:02", "00:09"), 0);
+            var near = PublicThree("00:01", "00:02", "00:02");
+            cycle.Observe(near, 500);
+            cycle.Observe(near, 750);
+            var view = new OverlayView();
+            view.Update(cycle, null, cycle.Status, true, false, 750);
+            Check(keys == "Q" && view.Count == bad && view.Rows.PublicClocks[bad] == "",
+                "do not include or skip a jumping group row " + bad);
+        }
     }
 
     private static void CheckPublicRecovery()
@@ -1320,6 +1411,7 @@ public static class Tests
         Check(activity.Update(false, 8500, 10502, false, 3000) == 0, "blur clears pause immediately");
         CheckVersionOne();
         CheckOverlay();
+        CheckClockReview();
         CheckNavigation();
         CheckPublicRecovery();
         CheckCompeting();

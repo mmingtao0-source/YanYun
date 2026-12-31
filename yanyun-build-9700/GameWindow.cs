@@ -1377,6 +1377,15 @@ namespace YanYun
         public bool EmptySale;
         public bool PriceConflict;
         public string[] PublicClocks;
+        // Display only. Rejected clocks stay empty in PublicClocks.
+        internal string[] HeldClocks;
+        internal Reading CopyForClockReview()
+        {
+            var copy = (Reading)MemberwiseClone();
+            if (PublicClocks != null) copy.PublicClocks = (string[])PublicClocks.Clone();
+            copy.HeldClocks = new string[5];
+            return copy;
+        }
         public decimal?[] PublicPrices;
         public int?[] Stock;
         public bool TooFast;

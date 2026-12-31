@@ -913,6 +913,7 @@ namespace YanYun
             {
                 decimal? price = rows == null ? null : rows.PublicPrices[i];
                 string when = rows == null ? "" : rows.PublicClocks[i];
+                string held = rows == null || rows.HeldClocks == null ? null : rows.HeldClocks[i];
                 bool eligible = cycle.Eligible(price);
                 bool marked = i == 0 && cycle.Locked;
                 cells[i,1].Text = price.HasValue ? price.Value.ToString("0.0") : "—";
@@ -923,8 +924,8 @@ namespace YanYun
                     firstPrice.ForeColor = cells[i,1].ForeColor;
                 }
                 cells[i,2].Text = rows != null && rows.Stock[i].HasValue ? rows.Stock[i].ToString() : "—";
-                cells[i,3].Text = String.IsNullOrEmpty(when) ? "—" : when;
-                cells[i,4].Text = marked ? "首行复核" : !price.HasValue ? "—" : !eligible ? "金额不符" :
+                cells[i,3].Text = held ?? (String.IsNullOrEmpty(when) ? "—" : when);
+                cells[i,4].Text = held != null ? "复核中" : marked ? "首行复核" : !price.HasValue ? "—" : !eligible ? "金额不符" :
                     String.IsNullOrEmpty(when) ? "复核中" : i == 0 ? "监测中" : "候选";
                 if (paused) cells[i,4].Text = "已暂停";
                 else if (marked && cycle.Buying) cells[i,4].Text = "已锁定";

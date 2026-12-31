@@ -10,7 +10,7 @@ using System.Threading.Tasks;
 
 namespace YanYun
 {
-    // One session per Start. Only the OCR worker owns the frame and writes snapshots.
+    // One session per Start. Only the OCR worker owns the bitmap.
     internal sealed class MarketSession
     {
         private readonly GameWindow game;
@@ -37,6 +37,7 @@ namespace YanYun
             game = window;
             reader = new Reader(item);
             cycle = current;
+            cycle.PublishListings = Publish;
             log = write;
             directory = screenshots;
         }
@@ -150,16 +151,41 @@ namespace YanYun
                 match ? "双排序 · 首行匹配" : "双排序已核对";
             log(Verification + " 价格序=" + String.Join("/", prices.PublicPrices) +
                 " 时间序=" + String.Join("/", times.PublicPrices));
-            Publish(times, watch.ElapsedMilliseconds);
+            Publish(cycle.ReviewClocks(times, 0));
         }
 
         // Never feed display history back into the decision frame. On a jumping
         // value wait for a matching second sample instead of showing a false price.
-        private void Publish(Reading row, long now)
+        private void Publish(Reading row)
         {
+            // Fast scans have only the three decision rows. They must pass the
+            // same review as full scans before the dashboard sees them.
+            if (row.Stock == null)
+            {
+                if (row.PublicPrices == null || row.PublicClocks == null) return;
+                var quick = new Reading { PublicPrices = new decimal?[5], PublicClocks = new string[5],
+                    HeldClocks = row.HeldClocks, Stock = new int?[5], SampleTime = DateTime.Now.ToString("HH:mm:ss") };
+                Array.Copy(row.PublicPrices, quick.PublicPrices, 3);
+                Array.Copy(row.PublicClocks, quick.PublicClocks, 3);
+                var prior = Listings;
+                if (prior != null && row.HeldClocks != null && row.HeldClocks[0] != null)
+                {
+                    // A spurious terminal clock skipped rows four and five.
+                    // Retain their text only, never prices or decision clocks.
+                    quick.HeldClocks = (string[])row.HeldClocks.Clone();
+                    for (int i = 3; i < 5; i++)
+                    {
+                        string time = (prior.HeldClocks == null ? null : prior.HeldClocks[i]) ?? prior.PublicClocks[i];
+                        if (!String.IsNullOrEmpty(time)) quick.HeldClocks[i] = time;
+                    }
+                }
+                Listings = quick;
+                return;
+            }
+            long now = watch.ElapsedMilliseconds;
             var display = new Reading { PublicPrices = (decimal?[])row.PublicPrices.Clone(),
-                PublicClocks = (string[])row.PublicClocks.Clone(), Stock = row.Stock, SampleTime = row.SampleTime };
-            bool retry = false;
+                PublicClocks = row.PublicClocks, HeldClocks = row.HeldClocks, Stock = row.Stock, SampleTime = row.SampleTime };
+            bool retry = row.HeldClocks != null;
             // A price without a clock (or vice versa) can be a transient effect.
             // Sample again soon, without borrowing a previous frame for decisions.
             for (int i = 0; i < 5; i++)
@@ -176,10 +202,6 @@ namespace YanYun
                         display.PublicPrices[i] = null;
                         retry = true;
                     }
-                    string before = previous.PublicClocks[i], after = row.PublicClocks[i];
-                    if (String.IsNullOrEmpty(before) || String.IsNullOrEmpty(after)) continue;
-                    int delta = Minutes(before) - Minutes(after);
-                    if (delta < 0 || delta > 1) { display.PublicClocks[i] = ""; retry = true; }
                 }
             }
             previous = row;
@@ -245,20 +267,8 @@ namespace YanYun
                 {
                     if (Verification == "等待公示" || Verification == "等待时间排序" ||
                         Verification == "等待重新定位") Verification = "时间排序";
-                    if (row.Clock == "00:00" || row.Clock == "00:01")
-                    {
-                        // Do not spend time on the two extra rows at the trigger.
-                        var quick = new Reading { PublicPrices = new decimal?[5], PublicClocks = new string[5],
-                            Stock = new int?[5], SampleTime = DateTime.Now.ToString("HH:mm:ss") };
-                        Array.Copy(row.PublicPrices, quick.PublicPrices, 3);
-                        Array.Copy(row.PublicClocks, quick.PublicClocks, 3);
-                        Listings = quick;
-                    }
-                    else if (start >= nextList)
-                    {
+                    if (row.Clock != "00:00" && row.Clock != "00:01" && start >= nextList)
                         reader.FillListings(frame, row);
-                        Publish(row, start);
-                    }
                 }
                 else if (!buying && !returning)
                 {
