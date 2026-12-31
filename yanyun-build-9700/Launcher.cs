@@ -1507,7 +1507,7 @@ namespace YanYun
                 if (claimEnabled) claimDaily = () => window.ClaimDaily(() => loop.StopRequested || loop.Paused);
                 cycle = new Cycle(window.Tap, repeat.Checked, (int)speed.Value, amount.Value,
                     compare.SelectedIndex == 1, (int)refreshInterval.Value, refreshKey.Text[0],
-                    () => window.SelectTimeOrder(paused, item), () => window.CancelAfterMiss(paused, item), window.TapWithSpace,
+                    () => window.SelectTimeOrder(paused, item), () => window.CancelPurchaseDialog(paused, item), window.TapWithSpace,
                     claimDaily, (int)delay.Value, floor, adaptive.Checked);
                 displayCycle = cycle;
                 var session = new MarketSession(window, item, cycle, log.Write,

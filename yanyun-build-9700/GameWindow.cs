@@ -387,7 +387,7 @@ namespace YanYun
             return true;
         }
 
-        internal bool CancelAfterMiss(Func<bool> stopped, string item)
+        internal bool CancelPurchaseDialog(Func<bool> stopped, string item)
         {
             if (stopped() || !Ready) return false;
             // Recheck immediately before Escape so a vanished dialog cannot back out of the market.
@@ -667,6 +667,8 @@ namespace YanYun
 
         private static string ParseClock(string text)
         {
+            // A thin 7 may lose its top bar. Only repair the hour, never the trigger minute.
+            if (Regex.IsMatch(text, @"^0/[:.,][0-5]\d$")) return "07:" + text.Substring(3);
             // Windows OCR sometimes turns the small colon into a dot or drops it.
             Match m = Regex.Match(text, @"(?<!\d)([0-2][0-9])[:.,]?([0-5][0-9])(?!\d)");
             return m.Success ? m.Groups[1].Value + ":" + m.Groups[2].Value : "";
@@ -716,8 +718,10 @@ namespace YanYun
                 if (String.CompareOrdinal(wide, "00:02") > 0 &&
                     wide == ParseClock(Region(frame, 691, 402, 92, 51, 1))) value = wide;
             }
-            if (value.StartsWith("07:") && HasOneStem(frame, row, 0))
+            if ((value.StartsWith("07:") || value.StartsWith("00:")) && HasOneStem(frame, row, 0))
                 return "01" + value.Substring(2);
+            if (value == "00:07" && HasOneStem(frame, row, 43) && HasClockZeros(frame, row))
+                return "00:01";
             // Invalid 7x seconds can be a second slanted 1 (e.g. 07:76 for 01:16).
             // Only recover non-trigger times when both stems are present.
             if (value.Length == 0 && row == 0 && HasOneStem(frame, row, 0) && HasOneStem(frame, row, 25))
@@ -784,24 +788,51 @@ namespace YanYun
 
         private static bool HasOneStem(Bitmap frame, int row, int offset)
         {
-            // On the 1440p listing the slanted 1 is often read as 7. Only
-            // correct a narrow top and a straight stem, never a trigger digit.
-            int stemRows = 0, topWidth = 0;
-            for (int y = 16; y <= 34; y++)
+            // Sample native pixels. A slanted 1 has a short cap and nearly
+            // vertical stem. A 7 has a long bar and travels farther to the left.
+            int cap = 0, stem = 0, minRight = 16, maxRight = -1;
+            for (int y = 417; y <= 436; y++)
             {
-                int width = 0;
-                for (int x = 30; x <= 44; x++)
+                int left = 16, right = -1;
+                for (int x = 0; x < 16; x++)
                 {
-                    Color p = frame.GetPixel((692 + x + offset) * frame.Width / 2560,
-                        (402 + row * RowPitch + y) * frame.Height / 1440);
-                    // The opaque strokes can be brighter than the translucent grey glyphs.
-                    if (p.R < 165 || p.R > 215 || Math.Abs(p.R - p.B) > 4 || Math.Abs(p.G - p.B) > 4) continue;
-                    width++;
-                    if (y >= 21 && x >= 34 && x <= 39) { stemRows++; break; }
+                    if (!ClockInk(frame, 719 + offset + x, y + row * RowPitch)) continue;
+                    if (left == 16) left = x;
+                    right = x;
                 }
-                if (y <= 20) topWidth = Math.Max(topWidth, width);
+                int width = right - left + 1;
+                if (y <= 424) cap = Math.Max(cap, width);
+                else if (width >= 1 && width <= 4)
+                {
+                    stem++;
+                    minRight = Math.Min(minRight, right);
+                    maxRight = Math.Max(maxRight, right);
+                }
             }
-            return topWidth >= 2 && topWidth <= 7 && stemRows >= 13;
+            // A 7 drifting off the left edge can look like a clipped upright stroke.
+            return cap >= 4 && cap <= 8 && stem >= 11 && minRight >= 3 && maxRight <= 13 &&
+                maxRight - minRight <= 4;
+        }
+
+        private static bool ClockInk(Bitmap frame, int x, int y)
+        {
+            var p = frame.GetPixel((2 * x + 1) * frame.Width / 5120, (2 * y + 1) * frame.Height / 2880);
+            return p.R >= 110 && p.R <= 215 && Math.Abs(p.R - p.B) <= 24 && Math.Abs(p.G - p.B) <= 24;
+        }
+
+        private static bool HasClockZeros(Bitmap frame, int row)
+        {
+            // Require all three hollow zeros at the same horizontal alignment.
+            using (var mask = new Bitmap(100, 48))
+            {
+                for (int y = 22; y <= 29; y++)
+                    for (int x = 5; x <= 70; x++)
+                        if (ClockInk(frame, 692 + x, 402 + row * RowPitch + y))
+                            mask.SetPixel(x, y, Color.White);
+                for (int dx = -2; dx <= 2; dx++)
+                    if (ZeroAt(mask, 17 + dx) && ZeroAt(mask, 34 + dx) && ZeroAt(mask, 60 + dx)) return true;
+                return false;
+            }
         }
 
         private string ReadClock(Bitmap frame, int row, bool neutralOnly = false, bool widerGrey = false)
@@ -909,7 +940,9 @@ namespace YanYun
                             ParseClock(Region(frame, 687, 400, 102, 52, 1)) == "00:01";
                     if (one || two || zero)
                     {
-                        if (!ZeroAt(digits, 17) || !ZeroAt(digits, 34) || !ZeroAt(digits, 60)) return "";
+                        if (!ZeroAt(digits, 17) || !ZeroAt(digits, 34) || !ZeroAt(digits, 60))
+                            return one && !two && !zero && HasOneStem(frame, row, 43) && HasClockZeros(frame, row)
+                                ? "00:01" : "";
                         if (zero && (ZeroAt(digits, 76) || ZeroAt(digits, 77))) return "00:00";
                         // The 2 has a long flat base. The 1 has a thin stem and no top bar like a 7.
                         if (two && widestBase >= 9) return "00:02";
@@ -1153,7 +1186,7 @@ namespace YanYun
         private Reading SaleRow(Bitmap frame, Reading reading, bool readOutcome)
         {
             if (reading.Overlay == MarketOverlay.Reward || reading.Overlay == MarketOverlay.PurchaseConfirm ||
-                reading.Overlay == MarketOverlay.DailyClaim)
+                reading.Overlay == MarketOverlay.UnverifiedPurchase || reading.Overlay == MarketOverlay.DailyClaim)
                 return reading;
             if (reading.Overlay == MarketOverlay.Waiting && String.IsNullOrEmpty(reading.Result))
                 return reading;
@@ -1218,6 +1251,7 @@ namespace YanYun
                 return new Reading { Overlay = MarketOverlay.Reward };
 
             // Isolate short notices from the character and other labels in the full crop.
+            string questions = center;
             if (ResultIn(center).Length == 0)
             {
                 string notice = Region(frame, 940, 420, 680, 460, 2);
@@ -1228,13 +1262,11 @@ namespace YanYun
                 // Upscaling can merge strokes. Retry only the same central area at native resolution.
                 using (var native = frame.Clone(new Rectangle(frame.Width / 4, frame.Height * 100 / 1440,
                     frame.Width / 2, frame.Height * 1100 / 1440), PixelFormat.Format32bppRgb))
-                    center += "|" + Text(native);
-            }
-            if (IsPurchaseConfirmation(center))
-            {
-                Match price = Regex.Match(center, @"是否使用[^|\d]{0,10}([0-9]{1,5}[.,][0-9][万亿])购买");
-                return new Reading { Overlay = MarketOverlay.PurchaseConfirm,
-                    Price = price.Success ? ParsePrice(price.Groups[1].Value) : null };
+                {
+                    string original = Text(native);
+                    center += "|" + original;
+                    questions += "|" + original;
+                }
             }
             bool waiting = IsCompeting(center) || center.Contains("等待中") || center.Contains("抢购中") ||
                 center.Contains("正在抢购") || center.Contains("等待抢购结果") ||
@@ -1244,18 +1276,60 @@ namespace YanYun
             // when the full-frame OCR misses it, including during post-result recovery.
             if (!waiting && !duplicate && ResultIn(center).Length == 0)
                 waiting = IsCompeting(Region(frame, 950, 805, 660, 110, 2));
+            // A pending order or result takes precedence over a fading confirmation.
+            if (!waiting && !duplicate && ResultIn(center).Length == 0 &&
+                (center.Contains("是否使用") || (center.Contains("购买") && center.Contains("确认"))))
+                return ReadPurchaseDialog(frame, questions, center);
             return new Reading { Result = ResultIn(center),
                 Overlay = waiting ? MarketOverlay.Waiting :
                     duplicate ? MarketOverlay.Duplicate : MarketOverlay.None };
         }
 
-        private bool IsPurchaseConfirmation(string text)
+        private static bool HasPurchaseControls(string text)
         {
-            // The confirmation hides the listing. Require the item, purchase question and both controls.
-            string name = Regex.Escape(Item).Replace("·", "[·.。]?");
-            return Regex.IsMatch(text, @"是否使用[^|]{1,24}购买" + name + @"(?![\p{L}\d·])") &&
-                text.IndexOf("Esc", StringComparison.OrdinalIgnoreCase) >= 0 &&
+            return text.IndexOf("Esc", StringComparison.OrdinalIgnoreCase) >= 0 &&
                 text.IndexOf("Space", StringComparison.OrdinalIgnoreCase) >= 0 && text.Contains("确认");
+        }
+
+        private Reading ReadPurchaseDialog(Bitmap frame, string text, string allCrops)
+        {
+            // OCR can replace the middle dot with a comma on small windows.
+            // Keep the complete name and price together within one question.
+            string name = Regex.Escape(Item).Replace("·", "[·.。,、]?");
+            string question = @"是否使用([^|]{1,24}?)购买" + name + @"(?=[?？|]|$)";
+            if (!HasPurchaseControls(text))
+                text += "|" + Region(frame, 1080, 790, 410, 100, 2);
+            // The enlarged notification crop can merge adjacent digits (9344 -> 93).
+            // Read the question at normal scale and ignore clipped product names.
+            string line = Region(frame, 840, 618, 670, 84, 1);
+            if (line.Contains("?")) text += "|" + line;
+            var matches = Regex.Matches(text, question);
+            if (!HasPurchaseControls(text) || (matches.Count == 0 && !Regex.IsMatch(allCrops, question)))
+                return new Reading { Overlay = MarketOverlay.UnverifiedPurchase, Diagnostic = "未确认弹窗商品或按键" };
+            // An enlarged-only title can identify the modal, never its price.
+            if (matches.Count == 0) return new Reading { Overlay = MarketOverlay.PurchaseConfirm };
+
+            decimal? price = null;
+            int longest = 0, parsedDigits = 0;
+            foreach (Match match in matches)
+            {
+                string raw = match.Groups[1].Value;
+                int digits = Regex.Replace(raw, @"\D", "").TrimStart('0').Length;
+                longest = Math.Max(longest, digits);
+                Match amount = Regex.Match(raw, @"^[.·,、。]*([0-9]{1,5}[.,][0-9][万亿])$");
+                if (!amount.Success) continue;
+                decimal? value = ParsePrice(amount.Groups[1].Value);
+                if (price.HasValue && price != value)
+                    return new Reading { Overlay = MarketOverlay.PurchaseConfirm, PriceConflict = true,
+                        Diagnostic = "确认弹窗金额冲突" };
+                price = value;
+                parsedDigits = digits;
+            }
+            // Even a scan missing its decimal point can expose a dropped digit.
+            if (price.HasValue && parsedDigits < longest)
+                return new Reading { Overlay = MarketOverlay.PurchaseConfirm, PriceConflict = true,
+                    Diagnostic = "确认弹窗金额位数不一致" };
+            return new Reading { Overlay = MarketOverlay.PurchaseConfirm, Price = price };
         }
 
         private bool RewardTitle(Bitmap frame)
@@ -1288,7 +1362,7 @@ namespace YanYun
 
     public enum MarketPage { Unknown, OnSale, Public }
     public enum ListingOrder { Unknown, Price, Time }
-    public enum MarketOverlay { None, Waiting, Reward, Duplicate, PurchaseConfirm, DailyClaim }
+    public enum MarketOverlay { None, Waiting, Reward, Duplicate, PurchaseConfirm, DailyClaim, UnverifiedPurchase }
 
     public sealed class Reading
     {

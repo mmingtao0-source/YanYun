@@ -331,6 +331,66 @@ public static class Tests
         Check(checks == 4 && cycle.Successes == 1 && cycle.Misses == 1, "reward correction ends cancellation");
     }
 
+    private static void CheckPurchaseDialog()
+    {
+        var sale = new Reading { Page = MarketPage.OnSale, Price = 9624.4M };
+        var dialog = new Reading { Overlay = MarketOverlay.PurchaseConfirm, Price = 9624.4M };
+        string keys = "";
+        int checks = 0;
+        var cycle = new Cycle(k => keys += k, false, 8, 10000M, true, cancelAfterMiss: () => {
+            if (++checks == 1) return false;
+            keys += "X";
+            return true;
+        });
+        Trigger(cycle, 9624.4M, 1000);
+        cycle.Observe(sale, 1100);
+        cycle.Tick(1100);
+        cycle.Observe(dialog, 1200);
+        cycle.Observe(dialog, 1350);
+        for (int t = 1500; t < 2850; t += 150) { cycle.Observe(dialog, t); cycle.Tick(t); }
+        Check(keys == "QT  " && cycle.Waiting, "give the first confirmation time to settle");
+        for (int t = 2850; t < 6000; t += 150) { cycle.Observe(dialog, t); cycle.Tick(t); }
+        Check(keys == "QT   " && cycle.Spaces == 3 && cycle.Waiting, "retry persistent confirmation only once");
+        cycle.Tick(71349);
+        Check(cycle.Waiting, "confirmation keeps original wait deadline");
+        cycle.Tick(71350);
+        cycle.Observe(dialog, 72000, 71351);
+        Check(checks == 0 && cycle.LastResult == "未确认", "no Escape on a stale dialog or invented result");
+        cycle.Observe(dialog, 72100);
+        cycle.Observe(dialog, 72300);
+        cycle.Observe(dialog, 72500);
+        Check(checks == 2 && keys == "QT   X", "recheck after timeout, cancel at most once");
+        cycle.Observe(sale, 72700);
+        Check(cycle.Returns == 0, "one clear frame cannot return through the modal");
+        cycle.Observe(sale, 72900);
+        cycle.Observe(Row("00:30", 9624.4M), 73000);
+        Check(keys == "QT   XET" && cycle.Misses == 0 && cycle.Successes == 0, "recover to public after timeout");
+
+        foreach (var interruption in new[] {
+            new Reading(), sale, new Reading { Overlay = MarketOverlay.UnverifiedPurchase },
+            new Reading { Overlay = MarketOverlay.Waiting }, new Reading { Overlay = MarketOverlay.Duplicate },
+            new Reading { Overlay = MarketOverlay.PurchaseConfirm },
+            new Reading { Overlay = MarketOverlay.PurchaseConfirm, Price = 9500M },
+            new Reading { Overlay = MarketOverlay.PurchaseConfirm, Price = 11000M },
+            new Reading { Overlay = MarketOverlay.PurchaseConfirm, Price = 9624.4M, PriceConflict = true },
+            new Reading { Overlay = MarketOverlay.PurchaseConfirm, Price = 9624.4M, UnconfirmedResult = "失之交臂" },
+            dialog })
+        {
+            keys = "";
+            cycle = new Cycle(k => keys += k, false, 8, 10000M, true);
+            Trigger(cycle, 9624.4M, 1000);
+            cycle.Observe(sale, 1100);
+            cycle.Tick(1100);
+            cycle.Observe(dialog, 1200);
+            cycle.Observe(dialog, 1350);
+            cycle.Observe(interruption, 2000, interruption == dialog ? 1400 : 1900);
+            for (int t = 2150; t <= 4800; t += 150) { cycle.Observe(dialog, t); cycle.Tick(t); }
+            Check(keys == "QT  " && cycle.Waiting, "disarm retry after " + interruption.Overlay + " " + interruption.Price);
+            cycle.Observe(new Reading { Overlay = MarketOverlay.Reward }, 5000);
+            Check(cycle.Finished && cycle.Successes == 1, "accept a late result after interrupted confirmation");
+        }
+    }
+
     private static void CheckDailyClaim()
     {
         string keys = "";
@@ -1267,6 +1327,7 @@ public static class Tests
         CheckConsecutiveListings();
         CheckGroupDeadlines();
         CheckAfterMiss();
+        CheckPurchaseDialog();
         CheckDailyClaim();
         CheckDiagnosticLog();
         CheckContinuousSale();
@@ -1601,6 +1662,21 @@ public static class Tests
             Check(reader.SaleRow(frame, true).Overlay == MarketOverlay.PurchaseConfirm &&
                 reader.PublicRow(frame, true).Overlay == MarketOverlay.PurchaseConfirm,
                 "purchase dialog OCR in sale and return scans");
+            foreach (string amount in new[] { "9624.4万", "1.0亿", "10944.7万" })
+            {
+                g.Clear(Color.Black);
+                g.DrawString("是否使用" + amount + "购买岁华·碧海流辉？", label, Brushes.White, 970, 620);
+                g.DrawString("Esc 取消     Space 确认", label, Brushes.White, 1100, 820);
+                foreach (int width in new[] { 2560, 1920, 1600 })
+                using (var panel = new Bitmap(frame, width, width * 9 / 16))
+                {
+                    var modal = reader.SaleRow(panel, true);
+                    bool safePrice = modal.Price == Reader.ParsePrice(amount) ||
+                        (amount == "10944.7万" && !modal.Price.HasValue);
+                    Check(modal.Overlay == MarketOverlay.PurchaseConfirm && safePrice,
+                        "confirm price " + amount + " at " + width + " got " + modal.Overlay + "/" + modal.Price);
+                }
+            }
             g.Clear(Color.Black);
             g.DrawString("是否使用9344.7万购买其他商品？", label, Brushes.White, 970, 620);
             g.DrawString("Esc 取消     Space 确认", label, Brushes.White, 1100, 820);
@@ -1686,6 +1762,17 @@ public static class Tests
                     reader.FillListings(panel, listing);
                     Check(Array.TrueForAll(listing.PublicPrices, p => p == 10000M),
                         "windowed list " + width + " " + String.Join("/", listing.PublicPrices));
+                }
+            }
+            foreach (string time in new[] { "00:01", "00:07", "01:33", "07:33" })
+            {
+                g.Clear(Color.FromArgb(7, 17, 23));
+                g.DrawString(time, digits, Brushes.LightGray, 698, 410);
+                foreach (int width in new[] { 2560, 1920, 1600 })
+                using (var panel = new Bitmap(frame, width, width * 9 / 16))
+                {
+                    string read = reader.PublicRow(panel).Clock;
+                    Check(read == time, "italic clock " + time + " at " + width + " got " + read);
                 }
             }
             foreach (string time in new[] { "00:00", "00:02", "00:01", "00:07", "00:11", "00:12", "00:57", "07:20", "07:50", "01:50" })

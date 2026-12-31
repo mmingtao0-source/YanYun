@@ -15,7 +15,7 @@ namespace YanYun
         private readonly Action<char> tap;
         private readonly Action<char> tapWithSpace;
         private readonly Func<bool> selectTimeOrder;
-        private readonly Func<bool> cancelAfterMiss;
+        private readonly Func<bool> cancelDialog;
         private readonly Func<bool> claimDaily;
         private bool cancelSent, dailyClaimSent;
         private bool priceOrderSeen, sortRequested;
@@ -32,7 +32,9 @@ namespace YanYun
         private bool warningVisible;
         private decimal? dialogPrice;
         private long dialogScan;
-        private bool confirmed;
+        private long retryDialogAt;
+        private const int DialogRetryMs = 1500;
+        private const int MaxDialogGapMs = 800;
         public int CurrentRefreshMs { get; private set; }
         public int Warnings { get; private set; }
         public string Timing { get; private set; }
@@ -106,7 +108,7 @@ namespace YanYun
             this.tap = tap;
             this.tapWithSpace = tapWithSpace ?? (key => { tap(key); tap(' '); });
             this.selectTimeOrder = selectTimeOrder;
-            this.cancelAfterMiss = cancelAfterMiss;
+            this.cancelDialog = cancelAfterMiss;
             this.claimDaily = claimDaily;
             this.repeatSuccess = repeatSuccess;
             this.spaceMs = spaceMs;
@@ -169,6 +171,7 @@ namespace YanYun
             saleObscured = true;
             canPressSpace = false;
             dialogPrice = null;
+            retryDialogAt = 0;
             clearSaleFrames = 0;
         }
 
@@ -289,7 +292,12 @@ namespace YanYun
         {
             if (Finished) return;
             Frames++;
-            if (frame.Overlay != MarketOverlay.PurchaseConfirm) dialogPrice = null;
+            if (frame.Overlay != MarketOverlay.PurchaseConfirm || !String.IsNullOrEmpty(frame.Result) ||
+                !String.IsNullOrEmpty(frame.UnconfirmedResult))
+            {
+                dialogPrice = null;
+                retryDialogAt = 0;
+            }
             canPressSpace = false;
             if ((Buying || Returning) && frame.Overlay == MarketOverlay.Waiting)
                 sawWaiting = true;
@@ -320,14 +328,18 @@ namespace YanYun
                 betweenResults = false;
             // LastResult is also displayed during later attempts. Only the post-result states
             // belong to that miss. Handle the dialog before the 70 s hold and group wait.
-            if ((betweenResults || Returning) && LastResult == "失之交臂" &&
-                frame.Overlay == MarketOverlay.PurchaseConfirm)
+            bool afterMiss = (betweenResults || Returning) && LastResult == "失之交臂";
+            bool timedOut = Returning && LastResult == "未确认" && attempted;
+            if ((afterMiss || timedOut) && frame.Overlay == MarketOverlay.PurchaseConfirm &&
+                String.IsNullOrEmpty(frame.Result) && String.IsNullOrEmpty(frame.UnconfirmedResult))
             {
                 saleObscured = true;
                 clearSaleFrames = 0;
-                if (!cancelSent && cancelAfterMiss != null)
-                    cancelSent = cancelAfterMiss();
-                Status = cancelSent ? "已取消确认，等待在售页" : "失之交臂，复核购买弹窗";
+                // The window callback rechecks the target immediately before Escape.
+                if (!cancelSent && cancelDialog != null && now - (scanStarted ?? now) <= MaxSaleScanAgeMs)
+                    cancelSent = cancelDialog();
+                Status = cancelSent ? "已发送取消，等待在售页" :
+                    timedOut ? "确认超时，复核购买弹窗" : "失之交臂，复核购买弹窗";
                 return;
             }
             if (GroupActive && !betweenResults && !attempted && frame.Overlay != MarketOverlay.Reward &&
@@ -376,23 +388,9 @@ namespace YanYun
                         Status = frame.Overlay == MarketOverlay.Duplicate ?
                             "重复提交，已停键等结果" : "已停键，等待结果";
                     }
-                    if (!Waiting && frame.Overlay == MarketOverlay.PurchaseConfirm)
+                    if (frame.Overlay == MarketOverlay.PurchaseConfirm)
                     {
-                        saleObscured = true;
-                        Status = confirmed ? "已确认，等待结果" : "复核购买金额";
-                        // Confirm only our own attempt, using two fresh matching dialog prices.
-                        if (!confirmed && attempted && !priceBlocked && !priceConflict &&
-                            now >= startKeys && now < pressDeadline && now - saleScan <= MaxSaleScanAgeMs &&
-                            Eligible(frame.Price) && frame.Price == dialogPrice && saleScan > dialogScan && saleScan - dialogScan <= 800)
-                        {
-                            tap(' ');
-                            Spaces++;
-                            confirmed = true;
-                            waitDeadline = now + WaitTimeoutMs;
-                            Status = "已确认，等待结果";
-                        }
-                        dialogScan = saleScan;
-                        dialogPrice = now - saleScan <= MaxSaleScanAgeMs ? frame.Price : null;
+                        ObserveDialog(frame, now);
                         return;
                     }
                     if (!Waiting) ObserveSale(frame);
@@ -424,8 +422,9 @@ namespace YanYun
                         pressDeadline = Math.Max(now + WaitTimeoutMs, groupDue[groupIndex] + GroupResultGraceMs);
                     }
                     betweenResults = true;
-                    confirmed = attempted = false;
+                    attempted = false;
                     dialogPrice = null;
+                    retryDialogAt = 0;
                     clearSaleFrames = 0;
                     saleObscured = true;
                     Status = LastResult + " " + groupIndex + "/" + groupDue.Length + "，等待下一条";
@@ -563,7 +562,9 @@ namespace YanYun
             TriggerRows = frame;
             ClearHistory();
             groupIndex = 0;
-            confirmed = attempted = priceBlocked = priceConflict = sawWaiting = false;
+            cancelSent = attempted = priceBlocked = priceConflict = sawWaiting = false;
+            dialogPrice = null;
+            retryDialogAt = 0;
             warningVisible = false;
             cleanRefreshes = 0;
             CurrentRefreshMs = refreshMs;
@@ -586,6 +587,7 @@ namespace YanYun
         {
             Buying = betweenResults = false;
             waitDeadline = 0;
+            retryDialogAt = 0;
             clearSaleFrames = 0;
             ResetCountdown();
             Returning = true;
@@ -601,6 +603,46 @@ namespace YanYun
                 Status = recovery + "，复核后回公示";
             }
             else Status = now < nextReturn ? "已停键，等满 70 秒" : "等待确认在售页";
+        }
+
+        private void ObserveDialog(Reading frame, long now)
+        {
+            saleObscured = true;
+            if (Waiting && retryDialogAt == 0) return;
+            bool valid = attempted && !priceBlocked && !priceConflict && !frame.PriceConflict &&
+                saleScan >= startKeys && now < pressDeadline && now - saleScan <= MaxSaleScanAgeMs &&
+                String.IsNullOrEmpty(frame.Result) && String.IsNullOrEmpty(frame.UnconfirmedResult) &&
+                Eligible(frame.Price);
+            bool matching = valid && frame.Price == dialogPrice && saleScan > dialogScan &&
+                saleScan - dialogScan <= MaxDialogGapMs;
+            dialogScan = saleScan;
+            dialogPrice = valid ? frame.Price : null;
+
+            if (Waiting)
+            {
+                // A gap, changed amount, spinner or order notice disarms the one retry.
+                if (!matching || now >= waitDeadline)
+                {
+                    retryDialogAt = 0;
+                    Status = "已停键，等待结果";
+                    return;
+                }
+                if (saleScan < retryDialogAt) return;
+                retryDialogAt = 0;
+                tap(' ');
+                Spaces++;
+                Status = "确认弹窗仍在，已补按一次，等待结果";
+                return;
+            }
+
+            Status = !frame.Price.HasValue ? "复核弹窗金额，暂不确认" :
+                !Eligible(frame.Price) ? "弹窗金额不符，暂不确认" : "复核购买金额";
+            if (!matching) return;
+            tap(' ');
+            Spaces++;
+            waitDeadline = now + WaitTimeoutMs;
+            retryDialogAt = now + DialogRetryMs;
+            Status = "已发送确认，等待结果";
         }
 
         private void ObserveSale(Reading frame)
@@ -677,6 +719,7 @@ namespace YanYun
             if (space)
             {
                 Spaces++;
+                if (!attempted) cancelSent = false;
                 if (!attempted && GroupActive && groupIndex > 0)
                     pressDeadline = Math.Max(pressDeadline, now + GroupResultGraceMs);
                 attempted = true;
