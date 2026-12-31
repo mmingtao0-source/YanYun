@@ -1517,7 +1517,7 @@ namespace YanYun
                         Func<bool> interrupted = () => paused() || !window.Ready;
                         new MarketNavigation(item, rareFirst).Enter(window, interrupted, report, claimEnabled);
                         session.VerifySort(interrupted, report);
-                    }, window.IdleRemaining, resume ? (Action)window.RestoreAfterIdle : null);
+                    }, window.IdleRemaining, resume ? (Action)window.RestoreAfterIdle : null, session.RecheckLayout);
                 active = loop;
                 duration.Restart();
                 sessionStart = DateTime.Now.ToString("MM-dd HH:mm:ss");
@@ -1540,6 +1540,8 @@ namespace YanYun
                         BeginInvoke((Action)delegate
                         {
                             if (active != loop) return;
+                            string currentWindow = ConnectionText(window);
+                            if (connection.Text != currentWindow) connection.Text = currentWindow;
                             state.Text = status;
                             clock.Text = time;
                             stats.Text = (window.Background ? "后台" : "前台") + "    ·    " + summary;

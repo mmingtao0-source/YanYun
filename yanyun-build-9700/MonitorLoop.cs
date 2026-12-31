@@ -82,6 +82,10 @@ namespace YanYun
         public int Spaces { get; private set; }
         public string LastResult { get; private set; }
         public string Clock { get; private set; }
+        private string lastDisplayClock;
+        private decimal? lastDisplayPrice;
+        private long displayUntil;
+        public string DisplayClock { get; private set; }
         public decimal? Price { get; private set; }
         public string Status { get; private set; }
 
@@ -109,7 +113,7 @@ namespace YanYun
             this.target = target;
             this.ceiling = ceiling;
             Status = "等待公示页面";
-            Clock = "--:--";
+            DisplayClock = Clock = "--:--";
             LastResult = "暂无";
         }
 
@@ -126,7 +130,8 @@ namespace YanYun
             ClearHistory();
             sortRequested = false;
             Price = null;
-            Clock = "--:--";
+            lastDisplayClock = null;
+            DisplayClock = Clock = "--:--";
             FirstRow = null;
             Timing = null;
             EstimatedDueMs = 0;
@@ -290,6 +295,8 @@ namespace YanYun
                 sawWaiting = true;
             if (frame.Overlay == MarketOverlay.DailyClaim)
             {
+                lastDisplayClock = null;
+                DisplayClock = "--:--";
                 ResetCountdown();
                 saleObscured = true;
                 clearSaleFrames = 0;
@@ -479,7 +486,9 @@ namespace YanYun
                 priceOrderSeen = priceOrder;
                 FirstRow = null;
                 Price = null;
-                Clock = "--:--";
+                lastDisplayClock = null;
+                DisplayClock = Clock = "--:--";
+                EstimatedDueMs = 0;
                 Status = priceOrder ? "等待时间排序" : "等待确认公示排序";
                 if (orderConfirmed && !sortRequested && selectTimeOrder != null)
                 {
@@ -504,8 +513,23 @@ namespace YanYun
             TrackClocks(frame, scanStarted ?? now);
             if (now - lastReading > 2500 || Price != frame.Price) ResetCountdown();
             lastReading = now;
+            if (now >= displayUntil || (frame.Price.HasValue && frame.Price != lastDisplayPrice))
+                lastDisplayClock = null;
             Price = frame.Price;
-            Clock = String.IsNullOrEmpty(frame.Clock) ? "--:--" : frame.Clock;
+            DisplayClock = Clock = String.IsNullOrEmpty(frame.Clock) ? "--:--" : frame.Clock;
+            // A single missed OCR frame may keep an explicitly labelled display value.
+            // Never carry a terminal reading or pass the retained text into scheduling.
+            if (Clock != "--:--")
+            {
+                lastDisplayClock = Price.HasValue && ParseClockMinutes(Clock) > 2 ? Clock : null;
+                lastDisplayPrice = Price;
+                displayUntil = now + 1500;
+            }
+            else if (lastDisplayClock != null)
+            {
+                DisplayClock = lastDisplayClock;
+                Timing = "上次读数 · 复核中";
+            }
             FirstRow = (Price.HasValue ? Price.Value.ToString("0.0") + " 万" : "未识别") + "    " + Clock;
             if (Price.HasValue && Clock != "--:--") ReadableRows++;
             if (Clock != "00:01" && Clock != "00:00")
@@ -566,7 +590,8 @@ namespace YanYun
             ResetCountdown();
             Returning = true;
             nextReturn = Math.Max(now, roundStarted + MinimumSaleMs);
-            Clock = "--:--";
+            lastDisplayClock = null;
+            DisplayClock = Clock = "--:--";
             Price = null;
             FirstRow = null;
             if (recovery != null)
@@ -702,6 +727,7 @@ namespace YanYun
         private readonly Cycle cycle;
         private readonly Action<string> log;
         private readonly Action<Action<string>> enterMarket;
+        private readonly Func<string> recheckLayout;
         private readonly Func<int> idleRemaining;
         private readonly Action restore;
         private volatile string stopReason;
@@ -793,13 +819,15 @@ namespace YanYun
         }
 
         public MonitorLoop(Cycle cycle, Func<bool> ready, Func<bool, Reading> read, Action<string> log = null,
-            Action<Action<string>> enterMarket = null, Func<int> idleRemaining = null, Action restore = null)
+            Action<Action<string>> enterMarket = null, Func<int> idleRemaining = null, Action restore = null,
+            Func<string> recheckLayout = null)
         {
             this.cycle = cycle;
             this.ready = ready;
             this.read = read;
             this.log = log;
             this.enterMarket = enterMarket;
+            this.recheckLayout = recheckLayout;
             this.idleRemaining = idleRemaining;
             this.restore = restore;
         }
@@ -912,6 +940,7 @@ namespace YanYun
                         cycle.InvalidateSamples();
                         if (!cycle.Buying && !cycle.Returning) entered = enterMarket == null;
                         unhealthySince = -1;
+                        repairs = 0;
                         nextFrame = nextUpdate = 0;
                         string message = Paused ? "已手动暂停" : "已恢复，重新核对画面";
                         Report(message, now);
@@ -984,27 +1013,36 @@ namespace YanYun
                         if (stopReason != null) return;
                         if (observedPause != Volatile.Read(ref pauseChanges)) continue;
                         bool wasBuying = cycle.Buying;
-                        cycle.Observe(result, now, scanStarted);
-                        // A missing row alone is normal. Only repair lost pages or a stuck sort.
-                        if (enterMarket != null && !wasBuying && !cycle.Buying && !cycle.Returning &&
-                            !cycle.Finished && result.Overlay == MarketOverlay.None)
+                        bool timeOrder = result.Page == MarketPage.Public && result.Order == ListingOrder.Time &&
+                            result.Overlay == MarketOverlay.None;
+                        bool complete = timeOrder && result.Price.HasValue && !String.IsNullOrEmpty(result.Clock);
+                        bool waiting = repairs >= 3 && !wasBuying && !cycle.Returning && !complete;
+                        // Stay passive while waiting. A fresh time-sorted frame must still
+                        // pass the ordinary two-frame trigger before any purchase.
+                        cycle.Observe(waiting ? new Reading() : result, now, scanStarted);
+                        if (recheckLayout != null && !wasBuying && !cycle.Buying && !cycle.Returning &&
+                            !cycle.Finished && (waiting || result.Overlay == MarketOverlay.None))
                         {
-                            if (result.Page == MarketPage.Public && result.Order == ListingOrder.Time)
+                            // An empty list is normal. Only count a missing first row when
+                            // the same frame contains listing data. Ignore gaps between full scans.
+                            bool hasData = result.Price.HasValue || !String.IsNullOrEmpty(result.Clock) ||
+                                (result.PublicClocks != null && Array.Exists(result.PublicClocks, s => !String.IsNullOrEmpty(s))) ||
+                                (result.PublicPrices != null && Array.Exists(result.PublicPrices, p => p.HasValue));
+                            if (complete || (timeOrder && !hasData && result.Stock != null))
                             {
                                 unhealthySince = -1;
                                 repairs = 0;
                             }
-                            else if (unhealthySince < 0) unhealthySince = now;
-                            else if (now - unhealthySince >= 3000)
+                            else if (unhealthySince < 0 && (!timeOrder || hasData)) unhealthySince = now;
+                            else if (unhealthySince >= 0 && now - unhealthySince >= (repairs >= 3 ? 10000 : 3000))
                             {
-                                if (++repairs > 3)
-                                    throw new InvalidOperationException("三次复核仍未确认目标公示页和时间排序，已停止。");
-                                string message = "复核页面和排序 " + repairs + "/3";
                                 cycle.LeavePublicPage();
-                                Report(message, now);
+                                repairs = Math.Min(3, repairs + 1);
+                                string message = repairs < 3 ? "复核公示区域 " + repairs + "/3" : "安全等待，重新识别";
                                 update(message, "--:--", Stats());
-                                entered = false;
+                                Report(message + " · " + recheckLayout(), watch.ElapsedMilliseconds);
                                 unhealthySince = -1;
+                                nextFrame = nextUpdate = 0;
                                 continue;
                             }
                         }
@@ -1053,7 +1091,7 @@ namespace YanYun
                     }
                     if (cycle.Finished || now >= nextUpdate)
                     {
-                        update(cycle.Status, cycle.Clock, Stats());
+                        update(repairs >= 3 ? "安全等待，核对公示首行和时间排序" : cycle.Status, cycle.DisplayClock, Stats());
                         nextUpdate = now + 250;
                     }
                     if (cycle.Finished) return;

@@ -58,7 +58,7 @@ namespace YanYun
             foreach (Rectangle candidate in new[] { centered, new Rectangle(0, 0, w, h),
                 new Rectangle(frame.Width - w, frame.Height - h, w, h) })
             {
-                if (score == 6) break;
+                if (score == FullLayoutScore) break;
                 using (var panel = frame.Clone(candidate, frame.PixelFormat))
                 {
                     Point point;
@@ -74,14 +74,39 @@ namespace YanYun
             return best;
         }
 
+        private const int FullLayoutScore = 3 + 8 + 4 + 1 + 1;
+
         private int LayoutScore(Bitmap frame, EntryStep step)
         {
             if (step == EntryStep.Back) return 0;
             if (step == EntryStep.Unclear) return 1;
             if (step != EntryStep.Ready) return 2;
             Reading row = reader.PublicRow(frame);
-            return 3 + (row.Order != ListingOrder.Unknown ? 1 : 0) +
+            // Prefer readable sorting, then geometry, then row data. Missing digits
+            // should not shift a centred panel to a different horizontal anchor.
+            return 3 + (row.Order != ListingOrder.Unknown ? 8 : 0) +
+                (SortIconAligned(frame) ? 4 : 0) +
                 (row.Price.HasValue ? 1 : 0) + (!String.IsNullOrEmpty(row.Clock) ? 1 : 0);
+        }
+
+        // The two upright edges of the sort icon are stable even on an empty list.
+        // This only ranks already verified public panels, never infers sort order.
+        private static bool SortIconAligned(Bitmap frame)
+        {
+            foreach (int edge in new[] { 733, 763 })
+            {
+                int hits = 0;
+                for (int y = 306; y <= 331; y += 2)
+                    for (int x = edge - 2; x <= edge + 2; x++)
+                    {
+                        Color p = frame.GetPixel(x * frame.Width / 2560, y * frame.Height / 1440);
+                        if (p.R < 100 || Math.Abs(p.R - p.B) > 24 || Math.Abs(p.G - p.B) > 24) continue;
+                        hits++;
+                        break;
+                    }
+                if (hits < 10) return false;
+            }
+            return true;
         }
 
         // Hover can color the text before a click. Require the active tab's underline.

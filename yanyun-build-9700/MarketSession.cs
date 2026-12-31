@@ -193,12 +193,42 @@ namespace YanYun
             return Int32.Parse(value.Substring(0, 2)) * 60 + Int32.Parse(value.Substring(3, 2));
         }
 
+        // Called between scans, never during sale/return. Re-evaluate the whole client
+        // without navigating or feeding this calibration frame to the purchase cycle.
+        public string RecheckLayout()
+        {
+            previous = Listings = null;
+            nextList = 0;
+            Verification = "等待公示";
+            using (var frame = game.CaptureClient())
+            {
+                Point point;
+                Rectangle view;
+                if (new MarketNavigation(reader.Item).IdentifyLayout(frame, out point, out view) != EntryStep.Ready)
+                    return "等待目标公示页";
+                using (var panel = frame.Clone(view, frame.PixelFormat))
+                {
+                    var row = reader.PublicRow(panel);
+                    if (row.Order == ListingOrder.Unknown) return "等待确认公示排序";
+                }
+                game.SetLayout(frame.Size, view);
+                return "重新定位公示列表 " + view;
+            }
+        }
+
         public Reading Inspect(bool buying)
         {
             long start = watch.ElapsedMilliseconds;
             bool returning = cycle.Returning;
-            using (Bitmap frame = game.Capture())
+            using (Bitmap frame = game.Capture(waitForLayout: !buying && !returning))
             {
+                if (frame == null)
+                {
+                    previous = Listings = null;
+                    Page = "窗口尺寸已变化";
+                    Verification = "等待重新定位";
+                    return new Reading { Diagnostic = Page };
+                }
                 var row = buying ? reader.SaleRow(frame, true) : reader.PublicRow(frame, returning);
                 bool knownPage = row.Page != MarketPage.Unknown;
                 if (knownPage && !reader.IsTarget(frame))
@@ -213,7 +243,8 @@ namespace YanYun
                     row.Page == MarketPage.Public ? "公示" : row.Page == MarketPage.OnSale ? "在售" : "复核中";
                 if (!buying && !returning && row.Order == ListingOrder.Time)
                 {
-                    if (Verification == "等待公示" || Verification == "等待时间排序") Verification = "时间排序";
+                    if (Verification == "等待公示" || Verification == "等待时间排序" ||
+                        Verification == "等待重新定位") Verification = "时间排序";
                     if (row.Clock == "00:00" || row.Clock == "00:01")
                     {
                         // Do not spend time on the two extra rows at the trigger.
@@ -228,6 +259,12 @@ namespace YanYun
                         reader.FillListings(frame, row);
                         Publish(row, start);
                     }
+                }
+                else if (!buying && !returning)
+                {
+                    previous = Listings = null;
+                    nextList = 0;
+                    Verification = "等待时间排序";
                 }
                 if (buying || returning) Record(frame, row);
                 ScanMs = (int)(watch.ElapsedMilliseconds - start);

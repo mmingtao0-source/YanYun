@@ -829,6 +829,55 @@ public static class Tests
             }
             using (var window = new Bitmap(frame, 2560, 1415))
                 Check(nav.Identify(window) == EntryStep.Ready, "windowed 2560x1415 public panel");
+            using (var listing = (Bitmap)frame.Clone())
+            {
+                using (var panel = Graphics.FromImage(listing))
+                using (var label = new Font("Microsoft YaHei UI", 27, GraphicsUnit.Pixel))
+                {
+                    panel.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    panel.DrawString("时间排序", label, Brushes.White, 605, 300);
+                    panel.DrawRectangle(Pens.LightGray, 733, 304, 30, 30);
+                    panel.DrawString("9870.2万", label, Brushes.White, 238, 360);
+                    panel.DrawString("00:04", label, Brushes.LightGray, 696, 409);
+                }
+                var reader = new Reader();
+                foreach (int width in new[] { 2560, 1920, 1600 })
+                using (var window = new Bitmap(listing, width, width * 9 / 16))
+                {
+                    Point point;
+                    Rectangle view;
+                    Check(nav.IdentifyLayout(window, out point, out view) == EntryStep.Ready &&
+                        view == new Rectangle(Point.Empty, window.Size), "public layout " + window.Size);
+                    var first = reader.PublicRow(window);
+                    Check(first.Order == ListingOrder.Time && first.Price == 9870.2M && first.Clock == "00:04",
+                        "public OCR at " + window.Size + " got " + first.Order + " " + first.Price + " " + first.Clock);
+                    Check(instrument.Identify(window) != EntryStep.Ready, "verify title at " + width);
+                }
+                using (var panel = Graphics.FromImage(listing))
+                using (var label = new Font("Microsoft YaHei UI", 27, GraphicsUnit.Pixel))
+                {
+                    panel.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    panel.FillRectangle(Brushes.Black, 680, 398, 104, 60);
+                    panel.DrawString("00:07", label, Brushes.LightGray, 696, 409);
+                }
+                foreach (int width in new[] { 2560, 1920, 1600 })
+                using (var window = new Bitmap(listing, width, width * 9 / 16))
+                {
+                    var first = reader.PublicRow(window);
+                    Check(first.Clock != "00:01" && first.Clock != "00:00", "never trigger from 00:07 at " + width);
+                }
+                foreach (int left in new[] { 17, 0, 34 })
+                using (var window = new Bitmap(2560, 1421))
+                {
+                    using (var client = Graphics.FromImage(window))
+                        client.DrawImage(listing, left, 0, 2526, 1421);
+                    Point point;
+                    Rectangle view;
+                    Check(nav.IdentifyLayout(window, out point, out view) == EntryStep.Ready &&
+                        view == new Rectangle(left, 0, 2526, 1421),
+                        "2560x1421 public layout at " + left + " got " + view);
+                }
+            }
             g.FillRectangle(Brushes.Black, 1910, 220, 415, 91);
             Check(nav.Identify(frame) != EntryStep.Ready, "wrong listing cannot start monitoring");
             g.DrawString("八音窍", font, Brushes.White, 1950, 233);
@@ -859,6 +908,57 @@ public static class Tests
         cycle.Observe(Row("00:01", 9600M), 700);
         cycle.Observe(Row("00:01", 9600M), 900);
         Check(keys == "R" && !cycle.Buying, "configured refresh key once, require two fresh eligible rows");
+    }
+
+    private static void CheckPublicRecovery()
+    {
+        var keys = new List<char>();
+        var cycle = new Cycle(keys.Add, false, 8, 10500M, true);
+        cycle.Observe(Row("00:32", 10000M), 0);
+        cycle.Observe(Row("", 10000M), 300);
+        Check(cycle.DisplayClock == "00:32" && cycle.Clock == "--:--" && cycle.Timing.Contains("上次") &&
+            !cycle.Locked, "brief dropout is display only");
+        cycle.Observe(Row("", null), 600);
+        Check(cycle.DisplayClock == "00:32" && cycle.Clock == "--:--" && !cycle.Price.HasValue &&
+            !cycle.Locked, "missing price and time never reuse trigger data");
+        cycle.Observe(Row("", 10000M), 1600);
+        Check(cycle.DisplayClock == "--:--", "do not extend stale text on repeated dropouts");
+        cycle.Observe(Row("00:09", 10000M), 1800);
+        cycle.Observe(Row("", 9000M), 1900);
+        Check(cycle.DisplayClock == "--:--", "changed price clears display");
+        cycle.Observe(Row("00:01", 9000M), 2000);
+        cycle.Observe(Row("", 9000M), 2100);
+        Check(cycle.DisplayClock == "--:--" && !cycle.Locked, "never hold a trigger clock");
+
+        int entries = 0, checks = 0, afterWait = 0;
+        int before = cycle.ReadableRows;
+        var watch = Stopwatch.StartNew();
+        var loop = new MonitorLoop(cycle, () => true, buying => {
+            if (watch.ElapsedMilliseconds > 20000) throw new Exception("public recovery timed out");
+            if (buying) return new Reading { Page = MarketPage.OnSale };
+            if (checks == 0)
+            {
+                var missing = PublicThree("", "00:01", "00:01");
+                missing.Price = missing.PublicPrices[0] = null;
+                return missing;
+            }
+            if (checks < 3) return new Reading();
+            if (++afterWait <= 2) return new Reading { Page = MarketPage.Public, Order = ListingOrder.Price };
+            return Row("00:01", 10000M);
+        }, null, report => entries++, recheckLayout: () => {
+            checks++;
+            return "复核";
+        });
+        bool waited = false;
+        loop.Run((status, time, info) => {
+            if (status.Contains("安全等待")) waited = true;
+            if (cycle.Buying) loop.Stop();
+        });
+        Check(entries == 1 && checks == 3 && waited && afterWait == 4,
+            "recover without navigating or stopping after three checks");
+        Check(cycle.ReadableRows == before + 2 && new string(keys.ToArray()) == "Q",
+            "wait for two fresh target frames after recovery, got " + (cycle.ReadableRows - before) +
+            " frames, keys " + new string(keys.ToArray()));
     }
 
     private static void CheckVersionOne()
@@ -1161,6 +1261,7 @@ public static class Tests
         CheckVersionOne();
         CheckOverlay();
         CheckNavigation();
+        CheckPublicRecovery();
         CheckCompeting();
         CheckAfternoonGroup();
         CheckConsecutiveListings();

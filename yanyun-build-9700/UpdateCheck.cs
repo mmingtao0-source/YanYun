@@ -18,8 +18,8 @@ namespace YanYun
     public static class UpdateCheck
     {
         // The public version can change independently of the increasing installer tag.
-        public const string DisplayVersion = "v1.2";
-        public const string Number = "1.5.1";
+        public const string DisplayVersion = "v1.2.1";
+        public const string Number = "1.5.2";
         public const string CurrentTag = "v" + Number;
         private const string Repository = "mmingtao0-source/YanYun";
         private const string Latest = "https://api.github.com/repos/" + Repository + "/releases/latest";

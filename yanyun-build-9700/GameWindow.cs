@@ -247,9 +247,18 @@ namespace YanYun
 
         public Bitmap Capture()
         {
+            return Capture(false);
+        }
+
+        internal Bitmap Capture(bool waitForLayout)
+        {
             Bitmap frame = CaptureClient();
             if (viewport.IsEmpty || (layoutClient == frame.Size && viewport.Size == frame.Size)) return frame;
-            using (frame) return frame.Clone(View(frame.Size), frame.PixelFormat);
+            using (frame)
+            {
+                if (waitForLayout && layoutClient != frame.Size) return null;
+                return frame.Clone(View(frame.Size), frame.PixelFormat);
+            }
         }
 
         internal Bitmap CaptureClient()
@@ -535,7 +544,9 @@ namespace YanYun
             string title = Region(frame, 1940, 210, 390, 90, 1);
             if (NormalizeName(title) == Item) return true;
             title = Region(frame, 1910, 220, 415, 91, 2).TrimStart('丨', '|');
-            return NormalizeName(title) == Item;
+            if (NormalizeName(title) == Item) return true;
+            return frame.Height != 1440 &&
+                NormalizeName(Region(frame, 1910, 210, 420, 96, 1).TrimStart('丨', '|')) == Item;
         }
 
         private OcrResult Recognize(Bitmap image)
@@ -697,6 +708,14 @@ namespace YanYun
             }
             if (value.Length == 0)
                 value = RecoverClock(frame, row);
+            // Fractional window scaling can cut through a digit in the normal
+            // mask. Require agreement on the wider crop, never arm a trigger here.
+            if (value.Length == 0 && row == 0 && frame.Height != 1440)
+            {
+                string wide = ParseClock(Region(frame, 687, 400, 102, 52, 2));
+                if (String.CompareOrdinal(wide, "00:02") > 0 &&
+                    wide == ParseClock(Region(frame, 691, 402, 92, 51, 1))) value = wide;
+            }
             if (value.StartsWith("07:") && HasOneStem(frame, row, 0))
                 return "01" + value.Substring(2);
             // Invalid 7x seconds can be a second slanted 1 (e.g. 07:76 for 01:16).
@@ -881,13 +900,20 @@ namespace YanYun
                     bool one = raw == "00:01" || clean == "00:01" || zoom == "00:01";
                     bool two = raw == "00:02" || clean == "00:02" || zoom == "00:02";
                     bool zero = raw == "00:00" || clean == "00:00" || zoom == "00:00";
+                    // At 1080p enlargement can make the slanted 1 look like 7.
+                    // Require two unzoomed crops and all the normal shape checks.
+                    bool thinOne = widestTop > 0 && widestTop < 10 && widestBase <= 5 && thinRows >= 8;
+                    if (frame.Height < 1440 && thinOne && (raw == "" || raw == "00:07") &&
+                        (clean == "" || clean == "00:07") && (zoom == "" || zoom == "00:07"))
+                        one = ParseClock(Region(frame, 692, 402, 90, 48, 1)) == "00:01" &&
+                            ParseClock(Region(frame, 687, 400, 102, 52, 1)) == "00:01";
                     if (one || two || zero)
                     {
                         if (!ZeroAt(digits, 17) || !ZeroAt(digits, 34) || !ZeroAt(digits, 60)) return "";
                         if (zero && (ZeroAt(digits, 76) || ZeroAt(digits, 77))) return "00:00";
                         // The 2 has a long flat base. The 1 has a thin stem and no top bar like a 7.
                         if (two && widestBase >= 9) return "00:02";
-                        if (one && widestTop > 0 && widestTop < 10 && widestBase <= 5 && thinRows >= 8)
+                        if (one && thinOne)
                             return "00:01";
                         return "";
                     }
@@ -915,7 +941,7 @@ namespace YanYun
 
         // Both OCR scales can report 7,0亿 for the same italic 1. Isolate the
         // first glyph at the blank column before the decimal, not the currency icon.
-        private static int LeadingDigit(Bitmap frame, int offset)
+        private static int LeadingDigit(Bitmap frame, int offset, int brightness = 135)
         {
             int[] widths = new int[48], right = new int[48];
             int left = -1, top = widths.Length, bottom = -1;
@@ -925,7 +951,7 @@ namespace YanYun
                 for (int y = 0; y < widths.Length; y++)
                 {
                     Color p = frame.GetPixel(x * frame.Width / 2560, (354 + offset + y) * frame.Height / 1440);
-                    if (p.R < 135 || Math.Abs(p.R - p.B) > 24 || Math.Abs(p.G - p.B) > 24) continue;
+                    if (p.R < brightness || Math.Abs(p.R - p.B) > 24 || Math.Abs(p.G - p.B) > 24) continue;
                     if (left < 0) left = x;
                     ink = true;
                     top = Math.Min(top, y);
@@ -957,14 +983,17 @@ namespace YanYun
         private decimal? RowPrice(Bitmap frame, int row)
         {
             bool conflict;
-            return RowPrice(frame, row, out conflict);
+            return RowPrice(frame, row, out conflict, true);
         }
 
-        private decimal? RowPrice(Bitmap frame, int row, out bool conflict)
+        private decimal? RowPrice(Bitmap frame, int row, out bool conflict, bool publicRow = false)
         {
             int offset = row * RowPitch;
             bool scaled = frame.Width != 2560 || frame.Height != 1440;
-            string first = Region(frame, 225, 346 + offset, 190, 64, scaled ? 2 : 3);
+            // Avoid magnifying the decimal point into a box on scaled public lists.
+            // Both crops still have to agree. Keep the sale confirmation path intact.
+            string first = scaled && publicRow ? Region(frame, 219, 347 + offset, 199, 63, 1) :
+                Region(frame, 225, 346 + offset, 190, 64, scaled ? 2 : 3);
             string second = scaled ? Region(frame, 229, 352 + offset, 156, 52, 1) :
                 Region(frame, 220, 345 + offset, 200, 68, 1);
             // Retry unreadable crops only. A short crop is safe only when we
@@ -972,6 +1001,8 @@ namespace YanYun
             if (first.Length > 0 || second.Length > 0)
             {
                 bool shortAmount = first.EndsWith("亿") || second.EndsWith("亿");
+                if (scaled && publicRow && !ParsePrice(first).HasValue)
+                    first = Region(frame, 226, 350 + offset, 175, 56, 2);
                 if (!ParsePrice(first).HasValue)
                     first = scaled ? Region(frame, 229, 352 + offset, 156, 52, 2) :
                         Region(frame, 225, 346 + offset, 190, 64, 2);
@@ -979,6 +1010,11 @@ namespace YanYun
                     second = Region(frame, 230, 350 + offset, 153, 53, 1);
                 if (shortAmount || first.EndsWith("亿") || second.EndsWith("亿"))
                 {
+                    if (scaled && publicRow && !ParsePrice(first).HasValue)
+                        first = Region(frame, 231, 353 + offset, 105, 51, 3);
+                    if (publicRow && !ParsePrice(second).HasValue)
+                        second = scaled ? Region(frame, 235, 350 + offset, 112, 60, 2) :
+                            Region(frame, 226, 350 + offset, 175, 56, 2);
                     if (!ParsePrice(first).HasValue)
                         first = scaled ? Region(frame, 234, 350 + offset, 100, 60, 2) :
                             Region(frame, 231, 353 + offset, 105, 51, 3);
@@ -992,6 +1028,10 @@ namespace YanYun
                 first[2] == second[2])
             {
                 int digit = LeadingDigit(frame, offset);
+                // At 900p the thin cap can be antialiased below the normal cutoff.
+                // Retry the same shape test only when both full values agree on 1.
+                if (digit == 0 && publicRow && frame.Height <= 1080 && first[0] == '1' && second[0] == '1')
+                    digit = LeadingDigit(frame, offset, 100);
                 conflict = digit == 0 || (digit == 7 && (first[0] != '7' || second[0] != '7'));
                 return conflict ? null : ParsePrice(digit + first.Substring(1));
             }
@@ -1036,6 +1076,8 @@ namespace YanYun
             if (IsPublicCaption(caption))
             {
                 string sort = Region(frame, 600, 295, 129, 44, 1);
+                if (frame.Height != 1440 && sort != "时间排序" && sort != "价格排序")
+                    sort = Region(frame, 600, 295, 129, 44, 2);
                 if (sort != "时间排序" && sort != "价格排序")
                     sort = Region(frame, 591, 280, 139, 73, 1);
                 if (sort != "时间排序" && sort != "价格排序")
@@ -1045,7 +1087,8 @@ namespace YanYun
                 if (sort == "时间排序") order = ListingOrder.Time;
                 if (sort == "价格排序") order = ListingOrder.Price;
             }
-            if (clock.Length == 0 && !price.HasValue && order == ListingOrder.Unknown) return new Reading();
+            if (clock.Length == 0 && !price.HasValue && order == ListingOrder.Unknown)
+                return new Reading { Diagnostic = IsPublicCaption(caption) ? "未读清排序和首行" : "未读清公示说明和首行" };
             var reading = new Reading { Page = MarketPage.Public, Order = order, Clock = clock, Price = price };
             if (clock.Length > 0 && order != ListingOrder.Price)
             {
